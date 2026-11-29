@@ -14,7 +14,7 @@ export async function runImageQueue(files,{read,stopped=()=>false,changed=()=>{}
   results[i]={state:'reading',text:'',diagnostic:''};changed(results,i);
   try{
    const result=await read(files[i],i);
-   results[i]={state:['done','partial','failed','cancelled'].includes(result.state)?result.state:'failed',text:String(result.text||''),diagnostic:String(result.diagnostic||''),...(result.state==='done'&&result.records?{records:result.records}:{})};
+   results[i]={state:['done','partial','failed','cancelled'].includes(result.state)?result.state:'failed',text:String(result.text||''),diagnostic:String(result.diagnostic||''),...(result.inspector?{inspector:result.inspector}:{}),...(result.state==='done'&&result.records?{records:result.records}:{})};
   }catch(_){results[i]={state:'failed',text:'',diagnostic:'Image processing failed'};}
   changed(results,i);
   if(results[i].state==='cancelled')break;
