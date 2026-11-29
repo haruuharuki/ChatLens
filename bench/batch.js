@@ -42,7 +42,7 @@ function renderQueue(){
  const picker=$('inspector-image'),previous=picker.value;
  picker.replaceChildren();
  queueResults.forEach((r,i)=>{if(!r.inspector)return;const option=document.createElement('option');option.value=String(i);option.textContent='ภาพ '+(i+1);picker.append(option);});
- if([...picker.options].some(o=>o.value===previous))picker.value=previous;
+ if(previous!==''&&queueResults[Number(previous)]?.inspector)picker.value=previous;
  picker.disabled=$('queue-copy-inspector').disabled;
  if(!multi)return;
  const states={pending:'รออ่าน',reading:'กำลังอ่าน',done:'อ่านเสร็จ',partial:'อ่านได้บางส่วน',failed:'อ่านไม่สำเร็จ',cancelled:'หยุดแล้ว'};
