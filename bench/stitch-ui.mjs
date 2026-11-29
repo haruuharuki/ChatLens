@@ -25,27 +25,47 @@ function avatarRows(ctx,w,h,x){
 function distance(a,b){
  return a.reduce((sum,v,i)=>sum+Math.abs(v-b[i]),0)/a.length;
 }
+function nearName(a,b){
+ const norm=s=>s.normalize('NFC').toLowerCase().replace(/\s+/g,'');
+ a=norm(a);b=norm(b);
+ if(a===b)return a.length>=5;
+ if(Math.min(a.length,b.length)<8)return false;
+ const aa=a.split('|'),bb=b.split('|');
+ if(aa.length>1&&bb.length>1&&aa.at(-1)!==bb.at(-1))return false;
+ let prev=Array.from({length:b.length+1},(_,i)=>i);
+ for(let i=1;i<=a.length;i++){const cur=[i];for(let j=1;j<=b.length;j++)cur[j]=Math.min(cur[j-1]+1,prev[j]+1,prev[j-1]+(a[i-1]===b[j-1]?0:1));prev=cur;}
+ return prev[b.length]<=2&&prev[b.length]/Math.max(a.length,b.length)<=.18;
+}
 function structuredLines(data,avatars,registry,x){
  const lines=(data.blocks||[]).flatMap(b=>(b.paragraphs||[]).flatMap(p=>p.lines||[])).sort((a,b)=>a.bbox.y0-b.bbox.y0);
  const rows=[];let headers=0;const used=new Set();
  if(!lines.length)return {rows:[{text:String(data.text||'').trim()}],headers};
  for(const l of lines){
-  const t=String(l.text||'').trim(), row={text:t};rows.push(row);
+  const t=String(l.text||'').trim(), row={text:t,kind:'body',y:l.bbox.y0,x:l.bbox.x0,end:l.bbox.y1};rows.push(row);
   const m=t.match(/^(.*?)\s+(\d{1,2}\/\d{1,2}\/\d{2,4},?\s*\d{1,2}:\d{2}.*)$/);
   if(!m)continue;
+  row.kind='header-candidate';
   const candidates=avatars.filter(a=>!used.has(a)&&Math.abs(a.y-l.bbox.y0)<x*.30);
   if(candidates.length!==1)continue;
   headers++;used.add(candidates[0]);
   const key=candidates[0].key,name=m[1].trim();
   const ranked=registry.map((g,i)=>({i,d:Math.max(...g.samples.map(k=>distance(k,key)))})).sort((a,b)=>a.d-b.d);
   const best=ranked[0],second=ranked[1];
+  const near=best&&best.d>.12&&best.d<=.16&&(!second||second.d-best.d>=.035)&&[...registry[best.i].votes].some(([n,v])=>v.count>=2&&nearName(n,name));
   let group;
-  if(best&&best.d<=.12&&(!second||second.d-best.d>=.035))group=registry[best.i];
+  if(near||(best&&best.d<=.12&&(!second||second.d-best.d>=.035)))group=registry[best.i];
   else {group={samples:[],votes:new Map(),id:registry.length+1};registry.push(group);}
   group.samples.push(key);
   const confidence=Number(l.confidence)||0;
   if(name){const vote=group.votes.get(name)||{count:0,sum:0};vote.count++;vote.sum+=confidence;group.votes.set(name,vote);}
-  Object.assign(row,{group,name,suffix:m[2],distance:best?.d??null,confidence,anchor:{avatarY:candidates[0].y,headerY:l.bbox.y0,avatarEnd:candidates[0].end}});
+  Object.assign(row,{kind:'header',near:!!near,group,name,suffix:m[2],distance:best?.d??null,confidence,anchor:{avatarY:candidates[0].y,headerY:l.bbox.y0,avatarEnd:candidates[0].end}});
+ }
+ // Conservative structural candidates: keep all original text.
+ for(let i=0;i<rows.length;i++){
+  const r=rows[i];if(r.kind!=='body')continue;
+  const next=rows[i+1];
+  if(next?.kind==='header'&&next.y-r.end>=0&&next.y-r.end<x*.65&&r.x>x*.18&&/^(?:[^\p{L}\p{N}]{0,4})@/u.test(r.text))r.kind='reply-candidate';
+  else if(r.x>x*.12&&/^[\s\d@๑๐=+\-]{1,8}$/.test(r.text))r.kind='reaction-candidate';
  }
  return {rows,headers};
 }
@@ -99,7 +119,7 @@ function show(c,start,end,label){
 }
 $('run').onclick=async()=>{
  const files=Array.from($('files').files);if(files.length<2||files.length>20){$('status').textContent='เลือก 2–20 ภาพ';return;}
- $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F2.4 Visual anchor preview'];
+ $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F2.5 Structure preview'];
  try{
   for(let i=0;i<files.length;i++){
    const next=await decode(files[i]);report.push('ภาพ '+(i+1)+': '+next.canvas.width+'×'+next.canvas.height+' crop='+next.cropped);
@@ -154,7 +174,8 @@ $('ocr').onclick=async()=>{
   for(let i=0;i<batches.length;i++){
    const b=batches[i],resolved=resolveRows(b.rows);
    parts[b.index]=resolved.text||parts[b.index];audit[i].reused=resolved.reused;
-   audit[i].groups=b.rows.filter(r=>r.group).map(r=>({id:r.group.id,distance:r.distance,confidence:r.confidence,anchor:r.anchor}));
+   audit[i].structure=b.rows.map((r,index)=>({index,kind:r.kind||'unknown',y:r.y,x:r.x})).filter(r=>r.kind!=='body');
+   audit[i].groups=b.rows.filter(r=>r.group).map(r=>({id:r.group.id,distance:r.distance,confidence:r.confidence,anchor:r.anchor,near:r.near}));
   }
   $('output').value=parts.join('\n');
   $('status').textContent=$('status').textContent.split('\nOCR audit:')[0]+'\nOCR audit: '+JSON.stringify(audit)+'\nCluster sizes: '+JSON.stringify(registry.map(g=>({id:g.id,samples:g.samples.length,votes:[...g.votes.values()].map(v=>v.count)})));
