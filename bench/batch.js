@@ -1,23 +1,25 @@
-import {MAX_QUEUE_IMAGES,moveQueueItem,runImageQueue,formatQueueTranscript} from './image-queue.mjs?v=e31';
-import {captureQueueEvidence,mergeQueueRecords} from './queue-merge.mjs?v=e31';
+import {headerStrips,refineE41Rows,missingFirstBodies,mentionChip} from './e41-layout.mjs?v=e41';
+import {resolveTimeline} from './e41-time.mjs?v=e41';
+import {MAX_QUEUE_IMAGES,moveQueueItem,runImageQueue,formatQueueTranscript} from './image-queue.mjs?v=e41';
+import {captureQueueEvidence,mergeQueueRecords} from './queue-merge.mjs?v=e41';
 import {linkReplyRegions} from './reply-identity.mjs?v=d5d';
 import {refineEdgeRows} from './d5d-layout.mjs?v=e31';
 import {conversationCrop,refineSemanticRows,headerBandBlocked,headerClockAligned,timedAuthorEvidence} from './d4-layout.mjs?v=e31';
-import {identicalNamePixels,resolveNameEvidence} from './name-evidence.mjs?v=e31';
+import {identicalNamePixels,resolveNameEvidence} from './name-evidence.mjs?v=e41';
 import {trailingBitmap} from './graphic-edge.mjs?v=d4';
 import {redundantSplit,tightenRecovery,classifyStructure,isolateNameBox,needsAlternateReading,alternateMatches} from './region-plan.mjs?v=d4';
 import {inferTextColumn,safeTextLeft,allowVerticalBand} from './smart-region.mjs?v=d2c12';
 import {benchmarkCropRect} from './safe-crop.mjs?v=d4';
 import {extractOCRLines} from '../lib/discord-structure.mjs';
 import {evaluateAlignedSamples,evaluateText} from './metrics.mjs';
-import {chooseBatchLines,compareRuns,safeBatchReport} from './batch-core.mjs?v=d1c';
+import {chooseBatchLines,compareRuns,safeBatchReport} from './batch-core.mjs?v=e41';
 import {MODEL_PATH,DICTIONARY_PATH,ORT_VERSION,OPEN_THAI_REVISION,recognitionSize,recognitionTensorFromRGBA,greedyCTC,parseDictionary,usableLineBox} from './openthai-core.mjs';
 import {runtimeSources,diagnosticReport} from './runtime-loader.mjs';
 import {classifyDiscordLine,coloredNameFraction,cleanBodyLineRGBA} from './line-guard.mjs?v=d1c';
 import {isolateBodyLayoutRGBA,referenceHasArtworkNotes} from './layout-guard.mjs';
 import {auditDetectedRegion,extendTextRight} from './region-audit.mjs?v=d1c';
 import {maskNonTextColors} from './text-color-mask.mjs';
-import {assembleTextTranscript,formatTextTranscript,parseHeader} from './text-transcript.mjs?v=e31';
+import {assembleTextTranscript,formatTextTranscript,parseHeader} from './text-transcript.mjs?v=e41';
 import {discoverHeaderBands,splitBoxesAtHeaders,combineRecognizedHeader} from './header-layout.mjs?v=d4';
 
 import {parseDiscordTimestamp} from './discord-timestamp.mjs?v=d1c';
@@ -114,7 +116,7 @@ async function detectLines(file){
  tesseractMs=Math.round(performance.now()-begin);
   const pixels=imageCanvas.getContext('2d',{willReadFrequently:true}).getImageData(0,0,imageCanvas.width,imageCanvas.height).data;
   imagePixels=pixels;
- ocrLines=extractOCRLines(out.data.blocks).filter(l=>usableLineBox(l,imageCanvas.width,imageCanvas.height)).map(l=>{
+ ocrLines=extractOCRLines(out.data.blocks).filter(l=>usableLineBox(l,imageCanvas.width,imageCanvas.height)||(/^[?!…]+$/u.test(String(l.text??'').trim())&&l.bbox&&l.bbox.x0>=0&&l.bbox.y0>=0&&l.bbox.x1<=imageCanvas.width&&l.bbox.y1<=imageCanvas.height&&l.bbox.x1-l.bbox.x0>=3&&l.bbox.y1-l.bbox.y0>=8)).map(l=>{
   const coloredFraction=coloredNameFraction(pixels,imageCanvas.width,imageCanvas.height,l.bbox);
   const type=classifyDiscordLine(l,{coloredFraction});
   return {...l,kind:type.kind,reason:type.reason};
@@ -132,30 +134,45 @@ async function detectLines(file){
   // headers, not Tesseract's sometimes mixed header+body boxes. Re-OCR narrow
   // horizontal strips before building the transcript. Source image unchanged.
   const bands=$('layout-headers').checked?discoverHeaderBands(pixels,imageCanvas.width,imageCanvas.height,{leftFraction:textColumn?Math.max(0,(textColumn.x-6)/imageCanvas.width):(cropApplied?.025:.07)}):[];
+  if($('layout-headers').checked){
+   const extra=headerStrips(ocrLines,pixels,imageCanvas.width,imageCanvas.height,textColumn);
+   for(const g of extra){const old=bands.find(b=>Math.min(b.y1,g.y1)-Math.max(b.y0,g.y0)>=(b.y1-b.y0)*.6);if(old){old.clockROI=g.clockROI;old.geometryName=g.nameROI;}else bands.push({...g,independent:true,geometryName:g.nameROI});}
+   bands.sort((a,b)=>a.y0-b.y0);
+  }
   if(bands.length){
    const original=ocrLines;
    const accepted=[],headers=[],nameCache=[];
    for(const band of bands){
-    const headerBox={x0:band.x0,y0:band.y0,x1:band.x1,y1:band.y1};
+    const headerBox={x0:Math.max(band.x0,band.geometryName?.x0??band.x0),y0:band.y0,x1:band.x1,y1:band.y1};
     const overlaps=original.filter(l=>Math.min(l.bbox.y1,band.y1)-Math.max(l.bbox.y0,band.y0)>=Math.min(12,(l.bbox.y1-l.bbox.y0)*.35));
-    if(headerBandBlocked(headerBox,overlaps,pixels,imageCanvas.width,imageCanvas.height,textColumn))continue;
+    if(mentionChip(headerBox,pixels,imageCanvas.width,imageCanvas.height,textColumn))continue;
+    const blocked=headerBandBlocked(headerBox,overlaps,pixels,imageCanvas.width,imageCanvas.height,textColumn);
+    if(blocked&&!band.clockROI)continue;
+    let clockEvidence=null,clock=null;
+    if(band.clockROI){const native=await rereadRegion({bbox:band.clockROI},'header');let scaled='';clock=parseDiscordTimestamp(native,{allowBare24:true});if(!clock?.date||blocked||band.independent){scaled=await rereadRegion({bbox:band.clockROI},'header',2);const alt=parseDiscordTimestamp(scaled,{allowBare24:true});if(!clock?.date&&alt?.date)clock=alt;}clockEvidence={native,scaled};}
+    if((blocked||band.independent)&&!clock?.date)continue;
     const nearbyLine=overlaps.filter(l=>(['header','mixed'].includes(l.kind)||timedAuthorEvidence(l,pixels,imageCanvas.width,imageCanvas.height,textColumn))&&headerClockAligned(headerBox,l))
       .find(l=>parseDiscordTimestamp(String(l.text||'').replace(/\s+/g,' ').trim(),{allowBare24:true}));
     const nearby=nearbyLine?String(nearbyLine.text||'').replace(/\s+/g,' ').trim():'';
     const reread=await rereadRegion({bbox:headerBox},'header');
-    if(!nearby&&!parseDiscordTimestamp(reread))continue;
+    if(!nearby&&!parseDiscordTimestamp(reread)&&!clock?.date)continue;
     const nameBox={...headerBox,x1:Math.min(headerBox.x1,Math.max(headerBox.x0+24,band.nameEnd+12))};
-    const tightName=isolateNameBox(headerBox,pixels,imageCanvas.width,imageCanvas.height,textColumn);
+    const oldTight=isolateNameBox(headerBox,pixels,imageCanvas.width,imageCanvas.height,textColumn);
+    const tightName=oldTight&&(!band.geometryName||oldTight.x1<=band.geometryName.x1+8)?oldTight:band.geometryName??oldTight;
     const cached=tightName&&nameCache.find(n=>identicalNamePixels(n.box,tightName,pixels,imageCanvas.width,imageCanvas.height));
     const nameOnly=cached?cached.scaled:await rereadRegion({bbox:tightName||nameBox},'header',tightName?2:1);
     const native=cached?cached.native:tightName?await rereadRegion({bbox:tightName},'header',1):'';
     if(tightName&&!cached)nameCache.push({box:tightName,scaled:nameOnly,native});
-    const {text,usedNameOnly}=combineRecognizedHeader({full:reread,nameOnly,nearby,trustedNameGeometry:Boolean(tightName)});
+    let {text,usedNameOnly}=combineRecognizedHeader({full:reread,nameOnly,nearby,trustedNameGeometry:Boolean(tightName)});
+    const stamp=parseDiscordTimestamp(text,{allowBare24:true});
+    if(clock?.date&&tightName&&native&&native===nameOnly&&!parseDiscordTimestamp(native)&&parseHeader(`${native} ${clock.raw}`,'header')){text=`${native} ${clock.raw}`;usedNameOnly=true;}
+    else if(!stamp&&clock?.date&&tightName&&parseHeader(`${native||nameOnly} ${clock.raw}`,'header')){text=`${native||nameOnly} ${clock.raw}`;usedNameOnly=true;}
+    if(clockEvidence&&!clockEvidence.scaled&&clock?.date&&stamp&&(stamp.time!==clock.time||stamp.date!==clock.date)){clockEvidence.scaled=await rereadRegion({bbox:band.clockROI},'header',2);}
     if(!parseHeader(text,'header'))continue;
     accepted.push(band);
-    headers.push({text,bbox:headerBox,headerTailBox:text===nearby?nearbyLine?.bbox:headerBox,kind:'header',reason:usedNameOnly?'แยกอ่านชื่อและเวลา':'ตรวจแถวชื่อจากตำแหน่งภาพ (ยังต้องตรวจชื่อ)',layoutHeader:true,nameROI:tightName||nameBox,nameEvidence:tightName?{full:reread,nearby,native,scaled:nameOnly,badge:tightName.badge}:null});
+    headers.push({text,bbox:headerBox,headerTailBox:text===nearby?nearbyLine?.bbox:headerBox,kind:'header',reason:usedNameOnly?'แยกอ่านชื่อและเวลา':'ตรวจแถวชื่อจากตำแหน่งภาพ (ยังต้องตรวจชื่อ)',layoutHeader:true,clockEvidence,nameROI:tightName||nameBox,nameEvidence:tightName?{full:reread,nearby,native,scaled:nameOnly,badge:tightName.badge,isolated:!!band.geometryName}:null});
    }
-   const separation=splitBoxesAtHeaders(original,accepted,imageCanvas.width);
+   const separation=splitBoxesAtHeaders(original.map(l=>l.kind==='reply'&&parseDiscordTimestamp(l.text,{allowBare24:true})&&accepted.some(b=>b.clockROI&&Math.min(b.y1,l.bbox.y1)-Math.max(b.y0,l.bbox.y0)>=(l.bbox.y1-l.bbox.y0)*.6)?{...l,kind:'header'}:l),accepted,imageCanvas.width);
    const improved=[...headers];
    for(const l of separation.lines){
     if(l.needsBodyRead){
@@ -190,6 +207,9 @@ async function detectLines(file){
    const combined=combineRecognizedHeader({full:l.text,nameOnly,nearby:l.text,trustedNameGeometry:true});
    if(parseHeader(combined.text,'mixed')){l.text=combined.text;l.nameROI=nameROI;l.nameEvidence={full,nearby:full,native,scaled:nameOnly,badge:nameROI.badge};}
   }
+  ocrLines=refineE41Rows(ocrLines,pixels,imageCanvas.width,imageCanvas.height,textColumn);
+  if($('layout-headers').checked){for(const r of missingFirstBodies(ocrLines,pixels,imageCanvas.width,imageCanvas.height,textColumn)){r.text=await rereadRegion(r,'body',2);ocrLines.push(r);}}
+  ocrLines=refineE41Rows(ocrLines,pixels,imageCanvas.width,imageCanvas.height,textColumn);
   ocrLines=linkReplyRegions(ocrLines,pixels,imageCanvas.width,imageCanvas.height,textColumn);
 }
 /** Targeted second pass: geometry is known; never include pixels outside it. */
@@ -417,7 +437,7 @@ function refreshTranscript(force=false){
    candidate:item?.candidate??null,variantReading:item?.variantReading??null,
    error:Boolean(item?.error),replyBodyRead:Boolean(line.replyIdentity&&item?.baseline!==line.text&&item?.prepared?.cleaned&&!item?.error),bulletRead:Boolean(line.bullet&&item?.candidate!==null&&item?.candidate!==undefined&&!item.error),bitmap:item?.prepared?.bitmap??null,truth:item?.truth??'',bodyOnly:line.kind==='mixed'?Boolean(item?.prepared?.mixedBand):true};
  });
- const resolved=resolveNameEvidence(rows,imagePixels,imageCanvas.width,imageCanvas.height);
+ const resolved=resolveTimeline(resolveNameEvidence(rows,imagePixels,imageCanvas.width,imageCanvas.height));
  lastNameResolutions=resolved.map(r=>r.nameResolution??r.replyNameResolution??null);
  const result=assembleTextTranscript(resolved);
  $('transcript-text').value=formatTextTranscript(result);
@@ -445,7 +465,7 @@ function refreshStats(){
 }
 function safeReport(loadMs=modelLoadMs){const c=counts();return safeBatchReport({detected:ocrLines.length,selected:items.length,completed:c.done.length,identical:c.identical,different:c.different,failures:c.failures,cancelled:wasCancelled,tesseractMs,modelLoadMs:loadMs,inferenceMs:totalInferenceMs,withTruth:items.filter(x=>x.truth.trim()&&!referenceHasArtworkNotes(x.truth)).length,tesseractLineMs,flaggedNonBody:ocrLines.filter(x=>x.kind!=='body').length})+`\nE.3.1 isolated name reads: ${nameReadCount}; name inference ms: ${nameInferenceMs}; contrast reads: ${variantReadCount}; contrast total ms: ${variantMs}`;}
 function transcriptReport(){
- return ['ChatLens E.3.1 — local side-by-side comparison',`Tesseract full screenshot ${tesseractMs} ms; OpenThai model load ${modelLoadMs} ms; sum inference ${totalInferenceMs} ms; isolated names ${nameReadCount}, ${nameInferenceMs} ms`,`Text column: ${JSON.stringify(textColumn)}`,`Edge clips: ${ocrLines.filter(l=>l.edgeClipped).length}; Edge strips: ${ocrLines.filter(l=>l.edgeTextTop!=null).length}; omitted occluded: ${ocrLines.filter(l=>l.omitEdge).length}; contrast reads: ${variantReadCount}, ${variantMs} ms; UI/graphic: ${ocrLines.filter(l=>l.kind==='graphic').length}; Reply identity links: ${ocrLines.filter(l=>l.replyIdentity).length}`,`Backup regions: ${JSON.stringify(ocrLines.map((l,i)=>l.alternateBody?{line:i+1,box:l.bbox}:null).filter(Boolean))}`, ...items.map(item=>`\n# Line ${item.index+1}\nKind: ${item.line.kind}; splitBody: ${Boolean(item.line.splitBody)}; layoutHeader: ${Boolean(item.line.layoutHeader)}\nName resolution: ${JSON.stringify(lastNameResolutions[item.index]??null)}\nName evidence: ${JSON.stringify(item.line.nameEvidence??null)}; OpenThai isolated: ${JSON.stringify(item.line.nameOpenThai??null)}; name contrast: ${JSON.stringify(item.line.nameVariant??null)}\nName ROI: ${JSON.stringify(item.line.nameROI??null)}; replyContinuation: ${Boolean(item.line.replyContinuation)}\nSource box: ${JSON.stringify(item.line.sourceBodyBox??item.line.bbox)}\nROI box: ${JSON.stringify(item.line.bbox)}; prepared: ${item.prepared.canvas.width}x${item.prepared.canvas.height}; origin: ${JSON.stringify(item.prepared.preparedOrigin??null)}; semantic: ${JSON.stringify({bullet:!!item.line.bullet,mention:!!item.line.mention,edited:!!item.line.edited,edgeTextTop:item.line.edgeTextTop??null,paragraph:!!item.line.paragraphBefore,textLeft:item.line.textLeft??null,textRight:item.line.textRight??null})}; smartLeft: ${item.prepared.smartLeft??"none"}; trailingBitmap: ${JSON.stringify(item.prepared.bitmap??null)}\nOriginal: ${item.rawBaseline}\nTesseract: ${item.baseline}\nOpenThai: ${item.error?'[ERROR]':item.candidate??'[NOT RUN]'}\nContrast: ${JSON.stringify(item.variantReading??null)}${item.truth.trim()?`\nGround truth: ${item.truth}`:''}`)].join('\n');
+ return ['ChatLens E.4.1 — local side-by-side comparison',`Tesseract full screenshot ${tesseractMs} ms; OpenThai model load ${modelLoadMs} ms; sum inference ${totalInferenceMs} ms; isolated names ${nameReadCount}, ${nameInferenceMs} ms`,`Text column: ${JSON.stringify(textColumn)}`,`Edge clips: ${ocrLines.filter(l=>l.edgeClipped).length}; Edge strips: ${ocrLines.filter(l=>l.edgeTextTop!=null).length}; omitted occluded: ${ocrLines.filter(l=>l.omitEdge).length}; contrast reads: ${variantReadCount}, ${variantMs} ms; UI/graphic: ${ocrLines.filter(l=>l.kind==='graphic').length}; Reply identity links: ${ocrLines.filter(l=>l.replyIdentity).length}`,`Backup regions: ${JSON.stringify(ocrLines.map((l,i)=>l.alternateBody?{line:i+1,box:l.bbox}:null).filter(Boolean))}`, ...items.map(item=>`\n# Line ${item.index+1}\nKind: ${item.line.kind}; splitBody: ${Boolean(item.line.splitBody)}; layoutHeader: ${Boolean(item.line.layoutHeader)}\nName resolution: ${JSON.stringify(lastNameResolutions[item.index]??null)}\nName evidence: ${JSON.stringify(item.line.nameEvidence??null)}; Clock evidence: ${JSON.stringify(item.line.clockEvidence??null)}; recovered body: ${!!item.line.recoveredBody}; short: ${!!item.line.shortVerified}; forwarded: ${!!item.line.forwarded}; OpenThai isolated: ${JSON.stringify(item.line.nameOpenThai??null)}; name contrast: ${JSON.stringify(item.line.nameVariant??null)}\nName ROI: ${JSON.stringify(item.line.nameROI??null)}; replyContinuation: ${Boolean(item.line.replyContinuation)}\nSource box: ${JSON.stringify(item.line.sourceBodyBox??item.line.bbox)}\nROI box: ${JSON.stringify(item.line.bbox)}; prepared: ${item.prepared.canvas.width}x${item.prepared.canvas.height}; origin: ${JSON.stringify(item.prepared.preparedOrigin??null)}; semantic: ${JSON.stringify({bullet:!!item.line.bullet,mention:!!item.line.mention,edited:!!item.line.edited,edgeTextTop:item.line.edgeTextTop??null,paragraph:!!item.line.paragraphBefore,textLeft:item.line.textLeft??null,textRight:item.line.textRight??null})}; smartLeft: ${item.prepared.smartLeft??"none"}; trailingBitmap: ${JSON.stringify(item.prepared.bitmap??null)}\nOriginal: ${item.rawBaseline}\nTesseract: ${item.baseline}\nOpenThai: ${item.error?'[ERROR]':item.candidate??'[NOT RUN]'}\nContrast: ${JSON.stringify(item.variantReading??null)}${item.truth.trim()?`\nGround truth: ${item.truth}`:''}`)].join('\n');
 }
 async function copyOrShow(text){
  try{await navigator.clipboard.writeText(text);say('✓ คัดลอกแล้ว');}
@@ -553,7 +573,7 @@ async function runImage(file,inQueue){
    if(wasCancelled||stopRequested)return {state:'cancelled',diagnostic:safeReport(modelWasLoaded?0:modelLoadMs)};
    const assembled=refreshTranscript(true);
    const text=$('transcript-text').value;$('transcript-panel').hidden=true;
-   const state=!text.trim()?'failed':(c.failures||c.done.length!==items.length||ocrLines.length>60||$('scope').value!=='all')?'partial':'done';
+   const state=!text.trim()?'failed':(c.failures||c.done.length!==items.length||ocrLines.filter(l=>!['graphic','covered','date'].includes(l.kind)&&(String(l.text||'').trim()||l.recoveredBody)).length>60||$('scope').value!=='all')?'partial':'done';
    const records=state==='done'&&assembled?captureQueueEvidence(assembled.result,assembled.rows,imagePixels,imageCanvas.width,imageCanvas.height,textColumn):null;
    return {state,text,records,diagnostic:safeReport(modelWasLoaded?0:modelLoadMs)};
   }
