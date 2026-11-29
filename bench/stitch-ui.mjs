@@ -5,17 +5,31 @@ const $=id=>document.getElementById(id);
 let running=false;
 const stripEvidence=new WeakMap();
 // Estimate the text edge from repeated bright avatar bands and aligned text ink.
-function layoutX(ctx,w,h){
- const fallback=Math.round(w*.115), limit=Math.round(w*.24),d=ctx.getImageData(0,0,limit,h).data;
- const hist=new Uint32Array(limit);
- for(let y=0;y<h;y++)for(let j=0;j<limit;j++){const k=(y*limit+j)*4;if(Math.max(d[k],d[k+1],d[k+2])>105)hist[j]++;}
- let best=fallback,score=0;
- for(let j=Math.round(w*.045);j<Math.round(w*.16);j++){
-  let left=0,right=0;const n=Math.max(3,Math.round(w*.006));
-  for(let k=1;k<=n;k++){left+=hist[j-k];right+=hist[j+k];}
-  if(right>h*.025*n&&right-left>score){score=right-left;best=j-2;}
+function layoutGeometry(ctx,w,h){
+ const limit=Math.round(w*.20),d=ctx.getImageData(0,0,limit,h).data;
+ const starts=new Uint32Array(limit),hist=new Uint32Array(limit);
+ for(let y=0;y<h;y++){
+  let run=0;
+  for(let j=0;j<limit;j++){
+   const k=(y*limit+j)*4,bright=Math.max(d[k],d[k+1],d[k+2])>105;
+   if(bright){hist[j]++;if(run>=Math.max(4,w*.004))starts[j]++;run=0;}else run++;
+  }
  }
- return score>h*.012*Math.max(3,Math.round(w*.006))?Math.max(1,best):fallback;
+ let best=0,score=0;
+ for(let j=Math.round(w*.045);j<Math.round(w*.15);j++){
+  let n=0;for(let k=0;k<4;k++)n+=starts[j+k];
+  if(n>score){score=n;best=j;}
+ }
+ const fallback=Math.round(w*.075);
+ const textX=score>=Math.max(8,h*.012)?Math.max(1,best-4):fallback;
+ const bands=[];let start=-1,last=-1;
+ for(let y=0;y<h;y++){
+  let n=0;for(let j=0;j<Math.floor(textX*.82);j++){const k=(y*limit+j)*4;if(Math.max(d[k],d[k+1],d[k+2])>85)n++;}
+  if(n>=textX*.12){if(start<0)start=y;last=y;}
+  if(start>=0&&(y-last>5||y===h-1)){const z=last-start+1;if(z>=textX*.35&&z<=textX*1.3)bands.push(z);start=-1;}
+ }
+ bands.sort((a,b)=>a-b);const avatarSize=bands.length?bands[Math.floor(bands.length/2)]:textX*.9;
+ return {textX,avatarSize,unit:Math.max(1,Math.round(avatarSize/ .94)),score,fallback:score<Math.max(8,h*.012)};
 }
 function miniAvatarBoxes(ctx,x,h,replies){
  const w=Math.round(x*.55),out=[];
@@ -31,7 +45,7 @@ function miniAvatarBoxes(ctx,x,h,replies){
 }
 
 // Avatar evidence is session-local. Similarity clusters are session-local; conflicting repeated names never override.
-function avatarRows(ctx,w,h,x){
+function avatarRows(ctx,w,h,x,u=x){
  const d=ctx.getImageData(0,0,x,h).data, rows=[];
  let start=-1,last=-1;
  for(let y=0;y<h;y++){
@@ -39,7 +53,7 @@ function avatarRows(ctx,w,h,x){
   if(n>=x*.12){if(start<0)start=y;last=y;}
   if(start>=0&&(y-last>5||y===h-1)){
    const height=last-start+1;
-   if(height>=x*.43&&height<=x*1.15&&last<h-4){
+   if(height>=u*.43&&height<=u*1.15&&last<h-4){
     let key=[];for(let a=0;a<6;a++)for(let b=0;b<6;b++){
      const yy=Math.min(last,Math.round(start+(a+.5)*height/6)),xx=Math.floor((b+.5)*x*.82/6),k=(yy*x+xx)*4;
      key.push(...[d[k],d[k+1],d[k+2]].map(v=>v/255));
@@ -49,20 +63,20 @@ function avatarRows(ctx,w,h,x){
  }return rows;
 }
 // Detect the horizontal arm and vertical stem of a Discord dark-mode reply connector.
-function replyAnchors(ctx,x,h){
+function replyAnchors(ctx,x,h,u=x){
  const d=ctx.getImageData(0,0,x,h).data,out=[];
  const match=(j,y)=>{if(j<0||j>=x||y<0||y>=h)return false;const k=(y*x+j)*4;return Math.abs(d[k]-71)<=5&&Math.abs(d[k+1]-72)<=5&&Math.abs(d[k+2]-81)<=5;};
  for(let y=0;y<h;y++){
   let start=-1;
   for(let j=Math.floor(x*.25);j<=x;j++){
    if(match(j,y)){if(start<0)start=j;continue;}
-   if(start>=0&&j-start>=x*.32&&j-start<=x*.85){
+   if(start>=0&&j-start>=u*.32&&j-start<=u*.85){
     let best=0;
-    for(let k=Math.max(0,start-Math.round(x*.18));k<=start+2;k++){
-     let n=0;for(let yy=y+Math.round(x*.12);yy<Math.min(h,y+Math.round(x*1.1));yy++){if(match(k,yy))n++;else if(n>0)break;}
+    for(let k=Math.max(0,start-Math.round(u*.18));k<=start+2;k++){
+     let n=0;for(let yy=y+Math.round(u*.12);yy<Math.min(h,y+Math.round(u*1.1));yy++){if(match(k,yy))n++;else if(n>0)break;}
      best=Math.max(best,n);
     }
-    if(best>=x*.28&&(!out.length||y-out.at(-1).y>x*.18))out.push({y,end:y+Math.round(x*.12)+best});
+    if(best>=u*.22&&(!out.length||y-out.at(-1).y>u*.18))out.push({y,end:y+Math.round(u*.12)+best});
    }start=-1;
   }
  }return out;
@@ -84,7 +98,7 @@ function nearName(a,b){
 
 // Find paired reaction pills using their dark fill and adjacent add-reaction button.
 // Require two wide filled horizontal runs across several rows; never mask isolated digits.
-function reactionBoxes(ctx,x,h,w){
+function reactionBoxes(ctx,x,h,w,u=x){
  const width=Math.min(w-x,Math.round(x*4)),d=ctx.getImageData(x,0,width,h).data,out=[];
  const neutral=i=>d[i*4]===41&&d[i*4+1]===41&&d[i*4+2]===46;
  const selected=i=>d[i*4]===41&&d[i*4+1]===44&&d[i*4+2]===80;
@@ -96,9 +110,9 @@ function reactionBoxes(ctx,x,h,w){
    for(const q of [j?p-1:-1,j+1<width?p+1:-1,p-width,p+width])if(q>=0&&q<seen.length&&!seen[q]&&neutral(q)){seen[q]=1;stack.push(q);}
   }
   const W=r-l+1,H=b-t+1;
-  if(W<x*.65||W>x*.9||H<x*.60||H>x*.78||l<x*.7||n<W*H*.55)continue;
+  if(W<u*.55||W>u*1.05||H<u*.48||H>u*.95||l<u*.55||n<W*H*.55)continue;
   let ink=0;for(let y=t+Math.round(x*.06);y<Math.min(h,t+Math.round(x*.14));y++)for(let j=0;j<l-5;j++){const p=y*width+j;if(neutral(p)||selected(p))ink++;}
-  if(ink<x*x*.045)continue;
+  if(ink<u*u*.045)continue;
   out.push({x:0,y:Math.max(0,t-3),end:Math.min(h,b+4),width:Math.min(width,r+4)});
  }
  return out;
@@ -155,14 +169,26 @@ function structuredLines(data,avatars,registry,x,replies=[]){
  }
  return {rows,headers};
 }
+function normalizeTimestamp(s){
+ const m=s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})(\s*BE)?[,]?\s*(\d{1,2}):(\d{2})\s*(AM|PM)?$/i);
+ if(!m)return s;
+ let a=+m[1],b=+m[2],year=+m[3],hour=+m[5],minute=+m[6];
+ if(m[4])year-=543;else if(year<100)year+=2000;
+ const month=m[4]?b:a,day=m[4]?a:b;
+ if(month<1||month>12||day<1||day>31||minute>59||hour>23)return s;
+ if(m[7]){if(hour<1||hour>12)return s;hour=hour%12+(m[7].toUpperCase()==='PM'?12:0);}
+ else if(!m[4])return s;
+ const pad=n=>String(n).padStart(2,'0');
+ return year+'-'+pad(month)+'-'+pad(day)+' '+pad(hour)+':'+pad(minute);
+}
 function resolveRows(rows){
  let reused=0;
  const text=rows.map(row=>{
   if(!row.group)return row.text;
   const votes=[...row.group.votes.entries()].sort((a,b)=>b[1].count-a[1].count||b[1].sum-a[1].sum);
   const top=votes[0],next=votes[1];
-  if(!top||top[1].count<2||top[1].sum/top[1].count<65||(next&&next[1].count>=2)||top[0]===row.name)return row.text;
-  reused++;return top[0]+' '+row.suffix;
+  if(!top||top[1].count<2||top[1].sum/top[1].count<65||(next&&next[1].count>=2&&(!nearName(top[0],next[0])||top[1].count<=next[1].count))||top[0]===row.name)return '['+normalizeTimestamp(row.suffix)+'] '+row.name;
+  reused++;return '['+normalizeTimestamp(row.suffix)+'] '+top[0];
  }).join('\n');
  return {text,reused};
 }
@@ -199,17 +225,17 @@ function safeCut(a,b,shift,start){
 function show(c,start,end,label){
  const height=end-start;if(height<=0)return;
  const section=document.createElement('section'),p=document.createElement('p');
- const ctx=c.getContext('2d'),x=layoutX(ctx,c.width,c.height);
- const avatars=avatarRows(ctx,c.width,c.height,x).filter(a=>a.y>=start&&a.y<end).map(a=>({...a,y:a.y-start,end:a.end-start}));
- const replies=replyAnchors(ctx,x,c.height).filter(a=>a.y>=start&&a.y<end).map(a=>({y:a.y-start,end:a.end-start}));
- stripEvidence.set(section,{avatars,replies,x});p.textContent=label;section.append(p);
+ const ctx=c.getContext('2d'),geometry=layoutGeometry(ctx,c.width,c.height),x=geometry.textX,u=geometry.unit;
+ const avatars=avatarRows(ctx,c.width,c.height,x,u).filter(a=>a.y>=start&&a.y<end).map(a=>({...a,y:a.y-start,end:a.end-start}));
+ const replies=replyAnchors(ctx,x,c.height,u).filter(a=>a.y>=start&&a.y<end).map(a=>({y:a.y-start,end:a.end-start}));
+ stripEvidence.set(section,{avatars,replies,geometry});p.textContent=label;section.append(p);
  // Encode each retained strip independently; release the full-size canvas.
  const strip=document.createElement('canvas');strip.width=c.width;strip.height=height;strip.getContext('2d').drawImage(c,0,start,c.width,height,0,0,c.width,height);
  const img=document.createElement('img');img.style.cssText='display:block;width:100%;height:auto';img.alt=label;img.src=strip.toDataURL('image/png');section.append(img);$('preview').append(section);strip.width=1;strip.height=1;
 }
 $('run').onclick=async()=>{
  const files=Array.from($('files').files);if(files.length<1||files.length>20){$('status').textContent='เลือก 1–20 ภาพ';return;}
- $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F2.11 Adaptive zone preview'];
+ $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F2.15 Geometry and transcript preview'];
  try{
   for(let i=0;i<files.length;i++){
    const next=await decode(files[i]);report.push('ภาพ '+(i+1)+': '+next.canvas.width+'×'+next.canvas.height+' crop='+next.cropped);
@@ -242,11 +268,11 @@ $('ocr').onclick=async()=>{
    const img=strips[i].querySelector('img');await img.decode();
    const c=document.createElement('canvas');c.width=img.naturalWidth;c.height=img.naturalHeight;
    const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(img,0,0);
-   const evidence=stripEvidence.get(strips[i]),x=evidence?.x||layoutX(ctx,c.width,c.height), h=c.height;
-   const local=avatarRows(ctx,c.width,h,x);
+   const evidence=stripEvidence.get(strips[i]),geometry=evidence?.geometry||layoutGeometry(ctx,c.width,c.height),x=geometry.textX,u=geometry.unit,h=c.height;
+   const local=avatarRows(ctx,c.width,h,x,u);
    const avatars=local.map(a=>{const matches=(evidence?.avatars||[]).filter(b=>Math.abs(a.y-b.y)<x*.18);return matches.length===1?matches[0]:a;});
-   const replies=evidence?.replies||replyAnchors(ctx,x,h);
-   const reactions=reactionBoxes(ctx,x,h,c.width),miniAvatars=miniAvatarBoxes(ctx,x,h,replies);
+   const replies=evidence?.replies||replyAnchors(ctx,x,h,u);
+   const reactions=reactionBoxes(ctx,x,h,c.width,u),miniAvatars=miniAvatarBoxes(ctx,x,h,replies);
    const visual=ctx.getImageData(0,0,x,h).data;
    const bands=[];let start=-1;
    for(let y=0;y<=h;y++){let count=0;if(y<h)for(let j=0;j<x;j++){const k=(y*x+j)*4;if(Math.max(visual[k],visual[k+1],visual[k+2])>85)count++;}
@@ -257,11 +283,11 @@ $('ocr').onclick=async()=>{
    textCanvas.getContext('2d').drawImage(c,x,0,c.width-x,h,0,0,c.width-x,h);
    const maskCtx=textCanvas.getContext('2d');maskCtx.fillStyle='rgb(26,26,30)';
    for(const b of [...reactions,...miniAvatars])maskCtx.fillRect(b.x,b.y,b.width,b.end-b.y);
-   const preview=document.createElement('details'),label=document.createElement('summary'),masked=document.createElement('img');label.textContent='Mask preview · '+(reactions.length+miniAvatars.length)+' ignore zones';masked.style.cssText='display:block;width:100%;height:auto';masked.src=textCanvas.toDataURL('image/png');preview.append(label,masked);strips[i].querySelector('details')?.remove();strips[i].append(preview);
+   const preview=document.createElement('details'),label=document.createElement('summary'),masked=document.createElement('img');label.textContent='Mask preview · textX '+x+' · avatar '+geometry.avatarSize+' · '+(reactions.length+miniAvatars.length)+' ignore zones';masked.style.cssText='display:block;width:100%;height:auto';masked.src=textCanvas.toDataURL('image/png');preview.append(label,masked);strips[i].querySelector('details')?.remove();strips[i].append(preview);
    let result;try{result=await worker.recognize(textCanvas,{}, {blocks:true,text:true});}finally{c.width=c.height=textCanvas.width=textCanvas.height=1;}
    const structured=structuredLines(result.data,avatars,registry,x,replies);
    // Reaction pixels are excluded before OCR; do not discard any recognized text by pattern.
-   audit.push({strip:i+1,textX:x,height:h,visualBands:bands,replyAnchors:replies,reactionBoxes:reactions,miniAvatarBoxes:miniAvatars,avatarCandidates:avatars.length,headers:structured.headers,reused:0,registrySize:registry.length,chars:structured.rows.map(r=>r.text).join('\n').length});
+   audit.push({strip:i+1,textX:x,geometry,height:h,visualBands:bands,replyAnchors:replies,reactionBoxes:reactions,miniAvatarBoxes:miniAvatars,avatarCandidates:avatars.length,headers:structured.headers,reused:0,registrySize:registry.length,chars:structured.rows.map(r=>r.text).join('\n').length});
    $('status').textContent=$('status').textContent.split('\nOCR audit:')[0]+'\nOCR audit: '+JSON.stringify(audit);
    const raw=structured.rows.map(r=>r.text).join('\n');
    if(i&&strips[i-1].textContent.includes('รอยต่อไม่ปลอดภัย'))parts.push('[รอยต่อไม่ยืนยัน — อาจมีข้อความซ้ำ]');
