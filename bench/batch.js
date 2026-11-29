@@ -1,6 +1,6 @@
 import {headerStrips,refineE41Rows,missingFirstBodies,mentionChip} from './e41-layout.mjs?v=e43';
 import {resolveTimeline} from './e41-time.mjs?v=e43';
-import {MAX_QUEUE_IMAGES,moveQueueItem,runImageQueue,formatQueueTranscript} from './image-queue.mjs?v=e43';
+import {MAX_QUEUE_IMAGES,moveQueueItem,runImageQueue,formatQueueTranscript} from './image-queue.mjs?v=e44a';
 import {captureQueueEvidence,mergeQueueRecords} from './queue-merge.mjs?v=e43';
 import {linkReplyRegions} from './reply-identity.mjs?v=d5d';
 import {refineEdgeRows} from './d5d-layout.mjs?v=e31';
@@ -38,6 +38,7 @@ function renderQueue(){
  $('review').disabled=busy||multi;$('start').disabled=busy||!queueFiles.length;
  $('start').textContent=multi?`อ่าน ${queueFiles.length} ภาพตามลำดับ`:'เริ่มอ่านบทสนทนา';
  $('queue-copy-safe').disabled=queueActive||!queueResults.some(r=>r.diagnostic);
+ $('queue-copy-inspector').disabled=queueActive||!queueResults.some(r=>r.inspector);
  if(!multi)return;
  const states={pending:'รออ่าน',reading:'กำลังอ่าน',done:'อ่านเสร็จ',partial:'อ่านได้บางส่วน',failed:'อ่านไม่สำเร็จ',cancelled:'หยุดแล้ว'};
  queueFiles.forEach((file,i)=>{
@@ -464,6 +465,13 @@ function refreshStats(){
  $('copy-text').disabled=!items.length;
 }
 function safeReport(loadMs=modelLoadMs){const c=counts();return safeBatchReport({detected:ocrLines.length,selected:items.length,completed:c.done.length,identical:c.identical,different:c.different,failures:c.failures,cancelled:wasCancelled,tesseractMs,modelLoadMs:loadMs,inferenceMs:totalInferenceMs,withTruth:items.filter(x=>x.truth.trim()&&!referenceHasArtworkNotes(x.truth)).length,tesseractLineMs,flaggedNonBody:ocrLines.filter(x=>x.kind!=='body').length})+`\nE.4.3 isolated name reads: ${nameReadCount}; name inference ms: ${nameInferenceMs}; contrast reads: ${variantReadCount}; contrast total ms: ${variantMs}; short verified: ${ocrLines.filter(l=>l.shortVerified).length}; recovered first body: ${ocrLines.filter(l=>l.recoveredBody).length}; mentions: ${ocrLines.filter(l=>l.mention).length}`;}
+function inspectorReport(assembled){
+ const byIndex=new Map(items.map(item=>[item.index,item]));
+ return {canvas:{width:imageCanvas.width,height:imageCanvas.height},textColumn,
+ detected:ocrLines.map((line,index)=>{const item=byIndex.get(index);return {id:index+1,box:line.bbox,kind:line.kind,reason:line.reason??null,original:line.text,selected:!!item,omitEdge:!!line.omitEdge,shortVerified:!!line.shortVerified,mention:!!line.mention,baseline:item?.baseline??null,candidate:item?.candidate??null,variant:item?.variantReading??null,error:!!item?.error};}),
+ resolved:assembled?.rows.map(r=>({box:r.bbox,kind:r.kind,original:r.originalText,baseline:r.baseline,candidate:r.candidate,nameResolution:r.nameResolution??null,timestampResolution:r.timestampResolution??null,omitEdge:!!r.omitEdge}))??[],
+ entries:assembled?.result.entries??[],beforeMerge:assembled?formatTextTranscript(assembled.result):''};
+}
 function transcriptReport(){
  return ['ChatLens E.4.3 — local side-by-side comparison',`Tesseract full screenshot ${tesseractMs} ms; OpenThai model load ${modelLoadMs} ms; sum inference ${totalInferenceMs} ms; isolated names ${nameReadCount}, ${nameInferenceMs} ms`,`Text column: ${JSON.stringify(textColumn)}`,`Edge clips: ${ocrLines.filter(l=>l.edgeClipped).length}; Edge strips: ${ocrLines.filter(l=>l.edgeTextTop!=null).length}; omitted occluded: ${ocrLines.filter(l=>l.omitEdge).length}; contrast reads: ${variantReadCount}, ${variantMs} ms; UI/graphic: ${ocrLines.filter(l=>l.kind==='graphic').length}; Reply identity links: ${ocrLines.filter(l=>l.replyIdentity).length}`,`Backup regions: ${JSON.stringify(ocrLines.map((l,i)=>l.alternateBody?{line:i+1,box:l.bbox}:null).filter(Boolean))}`, ...items.map(item=>`\n# Line ${item.index+1}\nKind: ${item.line.kind}; splitBody: ${Boolean(item.line.splitBody)}; layoutHeader: ${Boolean(item.line.layoutHeader)}\nName resolution: ${JSON.stringify(lastNameResolutions[item.index]??null)}\nName evidence: ${JSON.stringify(item.line.nameEvidence??null)}; Clock evidence: ${JSON.stringify(item.line.clockEvidence??null)}; recovered body: ${!!item.line.recoveredBody}; short: ${!!item.line.shortVerified}; forwarded: ${!!item.line.forwarded}; OpenThai isolated: ${JSON.stringify(item.line.nameOpenThai??null)}; name contrast: ${JSON.stringify(item.line.nameVariant??null)}\nName ROI: ${JSON.stringify(item.line.nameROI??null)}; replyContinuation: ${Boolean(item.line.replyContinuation)}\nSource box: ${JSON.stringify(item.line.sourceBodyBox??item.line.bbox)}\nROI box: ${JSON.stringify(item.line.bbox)}; prepared: ${item.prepared.canvas.width}x${item.prepared.canvas.height}; origin: ${JSON.stringify(item.prepared.preparedOrigin??null)}; semantic: ${JSON.stringify({bullet:!!item.line.bullet,mention:!!item.line.mention,edited:!!item.line.edited,edgeTextTop:item.line.edgeTextTop??null,paragraph:!!item.line.paragraphBefore,textLeft:item.line.textLeft??null,textRight:item.line.textRight??null})}; smartLeft: ${item.prepared.smartLeft??"none"}; trailingBitmap: ${JSON.stringify(item.prepared.bitmap??null)}\nOriginal: ${item.rawBaseline}\nTesseract: ${item.baseline}\nOpenThai: ${item.error?'[ERROR]':item.candidate??'[NOT RUN]'}\nContrast: ${JSON.stringify(item.variantReading??null)}${item.truth.trim()?`\nGround truth: ${item.truth}`:''}`)].join('\n');
 }
@@ -575,7 +583,7 @@ async function runImage(file,inQueue){
    const text=$('transcript-text').value;$('transcript-panel').hidden=true;
    const state=!text.trim()?'failed':(c.failures||c.done.length!==items.length||ocrLines.filter(l=>!['graphic','covered','date'].includes(l.kind)&&(String(l.text||'').trim()||l.recoveredBody)).length>60||$('scope').value!=='all')?'partial':'done';
    const records=state==='done'&&assembled?captureQueueEvidence(assembled.result,assembled.rows,imagePixels,imageCanvas.width,imageCanvas.height,textColumn):null;
-   return {state,text,records,diagnostic:safeReport(modelWasLoaded?0:modelLoadMs)};
+   return {state,text,records,inspector:inspectorReport(assembled),diagnostic:safeReport(modelWasLoaded?0:modelLoadMs)};
   }
   say(wasCancelled?`หยุดแล้ว · ร่างอาจไม่ครบ (${c.done.length}/${items.length} กรอบ)`:`✓ อ่านเสร็จ ${c.done.length}/${items.length} กรอบ · ตรวจร่างบทสนทนาด้านล่างก่อนคัดลอก`);
  }catch(err){
@@ -601,6 +609,11 @@ $('copy-safe').addEventListener('click',()=>copyOrShow(safeReport()));
 $('copy-text').addEventListener('click',()=>copyOrShow(transcriptReport()));
 $('transcript-text').addEventListener('input',()=>{transcriptEdited=true;});
 $('transcript-refresh').addEventListener('click',()=>{transcriptEdited=false;if(queueFiles.length>1)showQueueTranscript(true);else refreshTranscript(true);});
+$('queue-copy-inspector').addEventListener('click',()=>{
+ if(!window.confirm('รายงาน Inspector มีข้อความแชทจริง คัดลอกเพื่อส่งให้ผู้ที่ได้รับอนุญาตเท่านั้น ดำเนินการต่อหรือไม่?'))return;
+ const {text,...stats}=mergeQueueRecords(queueResults);
+ copyOrShow(JSON.stringify({version:'E.4.4a',images:queueResults.map((r,i)=>({image:i+1,state:r.state,diagnostic:r.diagnostic,inspector:r.inspector??null})),merge:stats,afterMerge:text},null,2));
+});
 $('queue-copy-safe').addEventListener('click',()=>{const {text,...stats}=mergeQueueRecords(queueResults);copyOrShow('E.4.3 merge counts: '+JSON.stringify(stats)+'\n\n'+queueResults.map((r,i)=>`Image ${i+1}: ${r.state}\n${r.diagnostic}`).join('\n\n'));});
 renderQueue();
 $('copy-transcript').addEventListener('click',()=>copyOrShow($('transcript-text').value));
