@@ -1,11 +1,11 @@
-import {headerStrips,refineE41Rows,missingFirstBodies,mentionChip} from './e41-layout.mjs?v=e41';
-import {resolveTimeline} from './e41-time.mjs?v=e41';
-import {MAX_QUEUE_IMAGES,moveQueueItem,runImageQueue,formatQueueTranscript} from './image-queue.mjs?v=e42';
-import {captureQueueEvidence,mergeQueueRecords} from './queue-merge.mjs?v=e42';
+import {headerStrips,refineE41Rows,missingFirstBodies,mentionChip} from './e41-layout.mjs?v=e43';
+import {resolveTimeline} from './e41-time.mjs?v=e43';
+import {MAX_QUEUE_IMAGES,moveQueueItem,runImageQueue,formatQueueTranscript} from './image-queue.mjs?v=e43';
+import {captureQueueEvidence,mergeQueueRecords} from './queue-merge.mjs?v=e43';
 import {linkReplyRegions} from './reply-identity.mjs?v=d5d';
 import {refineEdgeRows} from './d5d-layout.mjs?v=e31';
 import {conversationCrop,refineSemanticRows,headerBandBlocked,headerClockAligned,timedAuthorEvidence} from './d4-layout.mjs?v=e31';
-import {identicalNamePixels,resolveNameEvidence} from './name-evidence.mjs?v=e41';
+import {identicalNamePixels,resolveNameEvidence} from './name-evidence.mjs?v=e43';
 import {trailingBitmap} from './graphic-edge.mjs?v=d4';
 import {redundantSplit,tightenRecovery,classifyStructure,isolateNameBox,needsAlternateReading,alternateMatches} from './region-plan.mjs?v=d4';
 import {inferTextColumn,safeTextLeft,allowVerticalBand} from './smart-region.mjs?v=d2c12';
@@ -19,7 +19,7 @@ import {classifyDiscordLine,coloredNameFraction,cleanBodyLineRGBA} from './line-
 import {isolateBodyLayoutRGBA,referenceHasArtworkNotes} from './layout-guard.mjs';
 import {auditDetectedRegion,extendTextRight} from './region-audit.mjs?v=d1c';
 import {maskNonTextColors} from './text-color-mask.mjs';
-import {assembleTextTranscript,formatTextTranscript,parseHeader} from './text-transcript.mjs?v=e41';
+import {assembleTextTranscript,formatTextTranscript,parseHeader} from './text-transcript.mjs?v=e43';
 import {discoverHeaderBands,splitBoxesAtHeaders,combineRecognizedHeader} from './header-layout.mjs?v=d4';
 
 import {parseDiscordTimestamp} from './discord-timestamp.mjs?v=d1c';
@@ -59,7 +59,7 @@ function showQueueTranscript(force=false){
  if(transcriptEdited&&!force)return;
  const m=queueResults.some(r=>r.records)?mergeQueueRecords(queueResults):null;
  $('transcript-text').value=m?m.text:formatQueueTranscript(queueResults);
- $('transcript-warning').textContent=m?`E.4.2 · ยืนยันรอยต่อ ${m.overlaps} · รวมข้อความซ้อน ${m.mergedMessages} · กู้บรรทัด ${m.recoveredLines} · เชื่อมชื่อ ${m.nameLinks} · รอยต่อยังไม่ยืนยัน ${m.unresolved} · โปรดตรวจร่างก่อนคัดลอก`:'E.4.2 · ยังไม่มีหลักฐานสำหรับรวมภาพ · ตรวจร่างก่อนคัดลอก';
+ $('transcript-warning').textContent=m?`E.4.3 · ยืนยันภาพซ้อน ${m.pixelOverlaps} · รวมครบ ${m.overlaps} · รวมบางส่วน ${m.partialSeams} · รวมข้อความซ้อน ${m.mergedMessages} · กู้บรรทัด ${m.recoveredLines} · เชื่อมชื่อ ${m.nameLinks} · รอยต่อยังไม่ยืนยัน ${m.unresolved} · โปรดตรวจร่างก่อนคัดลอก`:'E.4.3 · ยังไม่มีหลักฐานสำหรับรวมภาพ · ตรวจร่างก่อนคัดลอก';
  $('transcript-panel').hidden=false;transcriptEdited=false;
 }
 async function runQueue(){
@@ -158,7 +158,7 @@ async function detectLines(file){
     if(!nearby&&!parseDiscordTimestamp(reread)&&!clock?.date)continue;
     const nameBox={...headerBox,x1:Math.min(headerBox.x1,Math.max(headerBox.x0+24,band.nameEnd+12))};
     const oldTight=isolateNameBox(headerBox,pixels,imageCanvas.width,imageCanvas.height,textColumn);
-    const tightName=oldTight&&(!band.geometryName||oldTight.x1<=band.geometryName.x1+8)?oldTight:band.geometryName??oldTight;
+    const tightName=band.geometryName&&clock?.date?band.geometryName:oldTight??band.geometryName;
     const cached=tightName&&nameCache.find(n=>identicalNamePixels(n.box,tightName,pixels,imageCanvas.width,imageCanvas.height));
     const nameOnly=cached?cached.scaled:await rereadRegion({bbox:tightName||nameBox},'header',tightName?2:1);
     const native=cached?cached.native:tightName?await rereadRegion({bbox:tightName},'header',1):'';
@@ -167,7 +167,7 @@ async function detectLines(file){
     const stamp=parseDiscordTimestamp(text,{allowBare24:true});
     if(clock?.date&&tightName&&native&&native===nameOnly&&!parseDiscordTimestamp(native)&&parseHeader(`${native} ${clock.raw}`,'header')){text=`${native} ${clock.raw}`;usedNameOnly=true;}
     else if(!stamp&&clock?.date&&tightName&&parseHeader(`${native||nameOnly} ${clock.raw}`,'header')){text=`${native||nameOnly} ${clock.raw}`;usedNameOnly=true;}
-    if(clockEvidence&&!clockEvidence.scaled&&clock?.date&&stamp&&(stamp.time!==clock.time||stamp.date!==clock.date)){clockEvidence.scaled=await rereadRegion({bbox:band.clockROI},'header',2);}
+    if(clockEvidence&&!clockEvidence.scaled&&clock?.date&&[stamp,parseDiscordTimestamp(reread),parseDiscordTimestamp(nearby)].some(t=>t?.date&&(t.time!==clock.time||t.date!==clock.date))){clockEvidence.scaled=await rereadRegion({bbox:band.clockROI},'header',2);}
     if(!parseHeader(text,'header'))continue;
     accepted.push(band);
     headers.push({text,bbox:headerBox,headerTailBox:text===nearby?nearbyLine?.bbox:headerBox,kind:'header',reason:usedNameOnly?'แยกอ่านชื่อและเวลา':'ตรวจแถวชื่อจากตำแหน่งภาพ (ยังต้องตรวจชื่อ)',layoutHeader:true,clockEvidence,nameROI:tightName||nameBox,nameEvidence:tightName?{full:reread,nearby,native,scaled:nameOnly,badge:tightName.badge,isolated:!!band.geometryName}:null});
@@ -221,7 +221,7 @@ async function rereadRegion(line,kind,scale=1){
  c.getContext('2d',{willReadFrequently:true}).drawImage(imageCanvas,x0,y0,sw,sh,0,0,c.width,c.height);
  // Header is a full single Discord username row. Do NOT use body-only masks
  // on names: that previously erased colored username glyphs entirely.
- if(kind==='body'&&$('text-only').checked){
+ if(kind==='body'&&!line.mention&&!line.shortVerified&&$('text-only').checked){
   const context=c.getContext('2d',{willReadFrequently:true}),im=context.getImageData(0,0,c.width,c.height);
   const filter=maskNonTextColors(im.data,c.width,c.height);im.data.set(filter.pixels);context.putImageData(im,0,0);
  }
@@ -290,7 +290,7 @@ function preparedLineCanvas(line){
  const expansion=!line.mention&&geometry&&$('extend-text').checked&&['body','mixed'].includes(line.kind)&&imagePixels?
   extendTextRight(imagePixels,imageCanvas.width,imageCanvas.height,bodyTarget):null;
  const safeLeft=!line.mention&&geometry&&line.kind==='body'?safeTextLeft(imagePixels,imageCanvas.width,imageCanvas.height,bodyTarget,textColumn):null;
- const x0=Math.max(0,Math.floor(bodyTarget.x0)-padX,safeLeft??0,line.textLeft??0),y0=Math.max(0,Math.floor(bodyTarget.y0)-padY,line.edgeTextTop??0);
+ const x0=Math.max(0,Math.floor(bodyTarget.x0)-padX,safeLeft??0,line.textLeft??0,mixedBand&&textColumn?.samples>=4?Math.max(0,Math.floor(textColumn.x-5)):0),y0=Math.max(0,Math.floor(bodyTarget.y0)-padY,line.edgeTextTop??0);
  const bitmap=!line.mention&&geometry&&['body','reply'].includes(line.kind)?trailingBitmap({...bodyTarget,x1:Math.min(imageCanvas.width,Math.ceil(expansion||bodyTarget.x1))},imagePixels,imageCanvas.width,imageCanvas.height,textColumn):null;
  const x1=Math.min(imageCanvas.width,line.textRight??bitmap?.cutX??Math.ceil(expansion||bodyTarget.x1)+padX),y1=Math.min(imageCanvas.height,Math.ceil(bodyTarget.y1)+padY);
  const c=document.createElement('canvas');c.width=Math.max(1,x1-x0);c.height=Math.max(1,y1-y0);
@@ -298,7 +298,7 @@ function preparedLineCanvas(line){
  // For headers, image-only regions and ambiguous fragments, show RAW pixels;
  // don't pretend that the image-cleanup heuristics understand their meaning.
  if(line.kind==='reply'&&(bitmap||line.textLeft))return {canvas:c,cleaned:true,layout:null,expansion:0,mixedBand:false,graphic:false,bitmap,preparedOrigin:{x:x0,y:y0}};
- if(line.mention)return {canvas:c,cleaned:true,layout:null,expansion:0,mixedBand:false,graphic:false,preparedOrigin:{x:x0,y:y0}};
+ if(line.mention||line.shortVerified)return {canvas:c,cleaned:true,layout:null,expansion:0,mixedBand:false,graphic:false,preparedOrigin:{x:x0,y:y0}};
  if(!focus||!['body','mixed'].includes(line.kind))return maybeTextOnly(c,{cleaned:Boolean(line.textLeft||line.textRight),layout:null,expansion:0,mixedBand:false,graphic:line.kind==='graphic'});
  const rgba=ctx.getImageData(0,0,c.width,c.height);
  const layout=geometry?isolateBodyLayoutRGBA(rgba.data,c.width,c.height,{absoluteX:x0,anchorX:null}):null;
@@ -463,9 +463,9 @@ function refreshStats(){
  $('copy-safe').disabled=!items.length;
  $('copy-text').disabled=!items.length;
 }
-function safeReport(loadMs=modelLoadMs){const c=counts();return safeBatchReport({detected:ocrLines.length,selected:items.length,completed:c.done.length,identical:c.identical,different:c.different,failures:c.failures,cancelled:wasCancelled,tesseractMs,modelLoadMs:loadMs,inferenceMs:totalInferenceMs,withTruth:items.filter(x=>x.truth.trim()&&!referenceHasArtworkNotes(x.truth)).length,tesseractLineMs,flaggedNonBody:ocrLines.filter(x=>x.kind!=='body').length})+`\nE.4.2 isolated name reads: ${nameReadCount}; name inference ms: ${nameInferenceMs}; contrast reads: ${variantReadCount}; contrast total ms: ${variantMs}`;}
+function safeReport(loadMs=modelLoadMs){const c=counts();return safeBatchReport({detected:ocrLines.length,selected:items.length,completed:c.done.length,identical:c.identical,different:c.different,failures:c.failures,cancelled:wasCancelled,tesseractMs,modelLoadMs:loadMs,inferenceMs:totalInferenceMs,withTruth:items.filter(x=>x.truth.trim()&&!referenceHasArtworkNotes(x.truth)).length,tesseractLineMs,flaggedNonBody:ocrLines.filter(x=>x.kind!=='body').length})+`\nE.4.3 isolated name reads: ${nameReadCount}; name inference ms: ${nameInferenceMs}; contrast reads: ${variantReadCount}; contrast total ms: ${variantMs}; short verified: ${ocrLines.filter(l=>l.shortVerified).length}; recovered first body: ${ocrLines.filter(l=>l.recoveredBody).length}; mentions: ${ocrLines.filter(l=>l.mention).length}`;}
 function transcriptReport(){
- return ['ChatLens E.4.2 — local side-by-side comparison',`Tesseract full screenshot ${tesseractMs} ms; OpenThai model load ${modelLoadMs} ms; sum inference ${totalInferenceMs} ms; isolated names ${nameReadCount}, ${nameInferenceMs} ms`,`Text column: ${JSON.stringify(textColumn)}`,`Edge clips: ${ocrLines.filter(l=>l.edgeClipped).length}; Edge strips: ${ocrLines.filter(l=>l.edgeTextTop!=null).length}; omitted occluded: ${ocrLines.filter(l=>l.omitEdge).length}; contrast reads: ${variantReadCount}, ${variantMs} ms; UI/graphic: ${ocrLines.filter(l=>l.kind==='graphic').length}; Reply identity links: ${ocrLines.filter(l=>l.replyIdentity).length}`,`Backup regions: ${JSON.stringify(ocrLines.map((l,i)=>l.alternateBody?{line:i+1,box:l.bbox}:null).filter(Boolean))}`, ...items.map(item=>`\n# Line ${item.index+1}\nKind: ${item.line.kind}; splitBody: ${Boolean(item.line.splitBody)}; layoutHeader: ${Boolean(item.line.layoutHeader)}\nName resolution: ${JSON.stringify(lastNameResolutions[item.index]??null)}\nName evidence: ${JSON.stringify(item.line.nameEvidence??null)}; Clock evidence: ${JSON.stringify(item.line.clockEvidence??null)}; recovered body: ${!!item.line.recoveredBody}; short: ${!!item.line.shortVerified}; forwarded: ${!!item.line.forwarded}; OpenThai isolated: ${JSON.stringify(item.line.nameOpenThai??null)}; name contrast: ${JSON.stringify(item.line.nameVariant??null)}\nName ROI: ${JSON.stringify(item.line.nameROI??null)}; replyContinuation: ${Boolean(item.line.replyContinuation)}\nSource box: ${JSON.stringify(item.line.sourceBodyBox??item.line.bbox)}\nROI box: ${JSON.stringify(item.line.bbox)}; prepared: ${item.prepared.canvas.width}x${item.prepared.canvas.height}; origin: ${JSON.stringify(item.prepared.preparedOrigin??null)}; semantic: ${JSON.stringify({bullet:!!item.line.bullet,mention:!!item.line.mention,edited:!!item.line.edited,edgeTextTop:item.line.edgeTextTop??null,paragraph:!!item.line.paragraphBefore,textLeft:item.line.textLeft??null,textRight:item.line.textRight??null})}; smartLeft: ${item.prepared.smartLeft??"none"}; trailingBitmap: ${JSON.stringify(item.prepared.bitmap??null)}\nOriginal: ${item.rawBaseline}\nTesseract: ${item.baseline}\nOpenThai: ${item.error?'[ERROR]':item.candidate??'[NOT RUN]'}\nContrast: ${JSON.stringify(item.variantReading??null)}${item.truth.trim()?`\nGround truth: ${item.truth}`:''}`)].join('\n');
+ return ['ChatLens E.4.3 — local side-by-side comparison',`Tesseract full screenshot ${tesseractMs} ms; OpenThai model load ${modelLoadMs} ms; sum inference ${totalInferenceMs} ms; isolated names ${nameReadCount}, ${nameInferenceMs} ms`,`Text column: ${JSON.stringify(textColumn)}`,`Edge clips: ${ocrLines.filter(l=>l.edgeClipped).length}; Edge strips: ${ocrLines.filter(l=>l.edgeTextTop!=null).length}; omitted occluded: ${ocrLines.filter(l=>l.omitEdge).length}; contrast reads: ${variantReadCount}, ${variantMs} ms; UI/graphic: ${ocrLines.filter(l=>l.kind==='graphic').length}; Reply identity links: ${ocrLines.filter(l=>l.replyIdentity).length}`,`Backup regions: ${JSON.stringify(ocrLines.map((l,i)=>l.alternateBody?{line:i+1,box:l.bbox}:null).filter(Boolean))}`, ...items.map(item=>`\n# Line ${item.index+1}\nKind: ${item.line.kind}; splitBody: ${Boolean(item.line.splitBody)}; layoutHeader: ${Boolean(item.line.layoutHeader)}\nName resolution: ${JSON.stringify(lastNameResolutions[item.index]??null)}\nName evidence: ${JSON.stringify(item.line.nameEvidence??null)}; Clock evidence: ${JSON.stringify(item.line.clockEvidence??null)}; recovered body: ${!!item.line.recoveredBody}; short: ${!!item.line.shortVerified}; forwarded: ${!!item.line.forwarded}; OpenThai isolated: ${JSON.stringify(item.line.nameOpenThai??null)}; name contrast: ${JSON.stringify(item.line.nameVariant??null)}\nName ROI: ${JSON.stringify(item.line.nameROI??null)}; replyContinuation: ${Boolean(item.line.replyContinuation)}\nSource box: ${JSON.stringify(item.line.sourceBodyBox??item.line.bbox)}\nROI box: ${JSON.stringify(item.line.bbox)}; prepared: ${item.prepared.canvas.width}x${item.prepared.canvas.height}; origin: ${JSON.stringify(item.prepared.preparedOrigin??null)}; semantic: ${JSON.stringify({bullet:!!item.line.bullet,mention:!!item.line.mention,edited:!!item.line.edited,edgeTextTop:item.line.edgeTextTop??null,paragraph:!!item.line.paragraphBefore,textLeft:item.line.textLeft??null,textRight:item.line.textRight??null})}; smartLeft: ${item.prepared.smartLeft??"none"}; trailingBitmap: ${JSON.stringify(item.prepared.bitmap??null)}\nOriginal: ${item.rawBaseline}\nTesseract: ${item.baseline}\nOpenThai: ${item.error?'[ERROR]':item.candidate??'[NOT RUN]'}\nContrast: ${JSON.stringify(item.variantReading??null)}${item.truth.trim()?`\nGround truth: ${item.truth}`:''}`)].join('\n');
 }
 async function copyOrShow(text){
  try{await navigator.clipboard.writeText(text);say('✓ คัดลอกแล้ว');}
@@ -601,7 +601,7 @@ $('copy-safe').addEventListener('click',()=>copyOrShow(safeReport()));
 $('copy-text').addEventListener('click',()=>copyOrShow(transcriptReport()));
 $('transcript-text').addEventListener('input',()=>{transcriptEdited=true;});
 $('transcript-refresh').addEventListener('click',()=>{transcriptEdited=false;if(queueFiles.length>1)showQueueTranscript(true);else refreshTranscript(true);});
-$('queue-copy-safe').addEventListener('click',()=>{const {text,...stats}=mergeQueueRecords(queueResults);copyOrShow('E.4.2 merge counts: '+JSON.stringify(stats)+'\n\n'+queueResults.map((r,i)=>`Image ${i+1}: ${r.state}\n${r.diagnostic}`).join('\n\n'));});
+$('queue-copy-safe').addEventListener('click',()=>{const {text,...stats}=mergeQueueRecords(queueResults);copyOrShow('E.4.3 merge counts: '+JSON.stringify(stats)+'\n\n'+queueResults.map((r,i)=>`Image ${i+1}: ${r.state}\n${r.diagnostic}`).join('\n\n'));});
 renderQueue();
 $('copy-transcript').addEventListener('click',()=>copyOrShow($('transcript-text').value));
 window.addEventListener('pagehide',()=>{try{worker?.terminate();onnx?.release();}catch(_){}});

@@ -1,5 +1,5 @@
 /** Same visible username pixels, not account identity. Local and per image. */
-import {parseHeader,chooseHeaderReading} from './text-transcript.mjs?v=e41';
+import {parseHeader,chooseHeaderReading} from './text-transcript.mjs?v=e43';
 import {thaiMarkDominates} from './region-output.mjs?v=e31';
 const clean=s=>String(s??'').normalize('NFC').replace(/\s+/g,' ').trim();
 const valid=b=>b&&['x0','x1','y0','y1'].every(k=>Number.isInteger(b[k]))&&b.x1>b.x0&&b.y1>b.y0;
@@ -25,7 +25,7 @@ function observations(r,head){
  const e=r.nameEvidence||{},out=[];
  const add=(s,source)=>{s=clean(s);if(nameOK(s))out.push({name:s,source});};
  for(const [raw,source] of [[e.full,'full'],[e.nearby,'nearby'],[r.kind==='header'?r.baseline:'','baseline']]){
-  const h=parseHeader(raw,r.kind);if(h&&h.time===head.time&&(!h.date||!head.date||h.date===head.date)&&!h.tail)add(h.speaker,source);
+  const h=parseHeader(raw,r.kind);if(h&&(e.isolated||h.time===head.time&&(!h.date||!head.date||h.date===head.date))&&!h.tail)add(h.speaker,source);
  }
  for(const [raw,source] of [[e.native,'native'],[e.scaled,'scaled']])if(!parseHeader(raw,'header'))add(raw,source);
  // For a visually isolated badge, compare a complete observed prefix of the
@@ -40,7 +40,7 @@ function observations(r,head){
   }
  }
  if(r.kind==='header'&&!r.error){
-  const h=parseHeader(r.candidate,'header');if(h&&h.time===head.time&&h.date===head.date&&!h.tail)add(h.speaker,'open-full');
+  const h=parseHeader(r.candidate,'header');if(h&&(e.isolated||h.time===head.time&&h.date===head.date)&&!h.tail)add(h.speaker,'open-full');
  }
  if(!parseHeader(r.nameOpenThai,'header'))add(r.nameOpenThai,'open-name');
  if(r.nameVariant&&clean(r.nameVariant.open)===clean(r.nameVariant.tess)&&!parseHeader(r.nameVariant.open,'header')){add(r.nameVariant.open,'open-name');add(r.nameVariant.tess,'variant-name');}

@@ -98,28 +98,41 @@ export function refineE41Rows(rows,p,w,h,column){
  const T=heightEstimate(rows,w,h),out=rows.map(r=>({...r})).sort((a,b)=>a.bbox.y0-b.bbox.y0||a.bbox.x0-b.bbox.x0);
  let previousReply=null,owner=null,forward=null,lastForward=null;
  for(let i=0;i<out.length;i++){
-  const r=out[i],b=r.bbox;if(!valid(b)||['covered','graphic','date'].includes(r.kind))continue;
+  const r=out[i],b=r.bbox;if(!valid(b)||['covered','date'].includes(r.kind))continue;
   const stamp=parseDiscordTimestamp(r.text??'',{allowBare24:true});
   const nextHead=out.slice(i+1).find(q=>['header','mixed'].includes(q.kind)&&parseDiscordTimestamp(q.text??'',{allowBare24:true}));
+  const chip=!r.layoutHeader&&!stamp&&mentionChip(b,p,w,h,column);
+  if(r.kind==='graphic'&&!chip)continue;
   const quote=replyRail(b,p,w,h,column,T)&&!stamp;
-  if(!r.layoutHeader&&!stamp&&mentionChip(b,p,w,h,column)&&!quote){Object.assign(r,{kind:'body',mention:true,replyContinuation:false,replyIdentity:null,textLeft:Math.max(0,Math.floor(column.x-4)),reason:'E41: visible mention chip'});}
+  if(chip){Object.assign(r,{kind:'body',mention:true,replyContinuation:false,replyIdentity:null,textLeft:Math.max(0,Math.floor(column.x-4)),reason:'E41: visible mention chip'});}
   else if(!r.layoutHeader&&quote){Object.assign(r,{kind:'reply',replyContinuation:false,reason:'E41: visible reply connector'});}
   else if(!r.layoutHeader&&!stamp&&!r.mention&&previousReply&&b.y0-previousReply.bbox.y1<=T*.65&&b.y0>=previousReply.bbox.y0&&nextHead&&nextHead.bbox.y0-b.y1<=T*1.25&&mutedRow(b,p,w,h,column,T)){
    Object.assign(r,{kind:'reply',replyContinuation:true,reason:'E41: muted continuation of visible reply'});
   }
   if(r.kind==='reply'){previousReply=r;continue;}previousReply=null;
-  if(['header','mixed'].includes(r.kind)&&stamp){owner=r;forward=null;lastForward=null;continue;}
-  if(['header','mixed'].includes(r.kind)&&!stamp&&owner&&b.y0>owner.bbox.y1&&Math.abs(b.x0-column.x)<=T*.5&&mutedRow(b,p,w,h,column,T)===false&&count(p,w,h,{...b,x0:column.x,x1:Math.min(b.x1,column.x+T*3)},white)>T){r.kind='body';r.nameEvidence=null;r.layoutHeader=false;}
+  if(['header','mixed'].includes(r.kind)&&stamp&&!r.mention){owner=r;forward=null;lastForward=null;continue;}
+  if(['header','mixed'].includes(r.kind)&&!stamp&&owner&&b.y0>=owner.bbox.y1-4&&b.y0-owner.bbox.y1<=T*3&&b.x0<=column.x+T*.5&&b.x1>column.x&&mutedRow(b,p,w,h,column,T)===false){
+   const region={...b,x0:column.x,x1:Math.min(b.x1,column.x+T*3)},avatar={...b,x0:Math.max(0,column.x-T*2),x1:Math.max(0,column.x-T*.4)};
+   if(count(p,w,h,region,white)>T&&count(p,w,h,region,vivid)<T*.2&&count(p,w,h,avatar,ink)<T*T*.08){r.kind='body';r.nameEvidence=null;r.layoutHeader=false;r.bodyOwnership=true;}
+  }
   if(!['body','fragment'].includes(r.kind))continue;
   if(!r.mention&&!r.bullet&&graphicBox(b,p,w,h,column,T)){r.kind='graphic';r.alternateBody=false;r.reason='E41: dense image-like pixels';continue;}
   const X=column.x,atColumn=b.x1>X&&b.x0<=X+T*.45;
+  // A body ROI that extends into an avatar gutter is not evidence of letters
+  // there. Use the independently inferred column only when visible text starts
+  // at that column; leave indented bullets and quote regions untouched.
+  const textStart={...b,x0:Math.max(0,Math.floor(X-T*.12)),x1:Math.min(b.x1,Math.ceil(X+T*1.1))};
+  if(column.samples>=4&&atColumn&&!r.bullet&&!r.mention&&b.x0<X-T*.5&&count(p,w,h,textStart,white)>=Math.max(4,T*.3)){r.textLeft=Math.max(r.textLeft??0,textStart.x0);}
   // Retain complete, ordinary orphan body lines; drop only top ink visibly
   // sliced in the text column (not a neighboring clipped name/avatar).
   if(b.y0<=2&&b.y1<T*.85&&!r.mention){const q={x0:Math.max(0,Math.floor(X)),x1:Math.min(w,b.x1),y0:0,y1:2};if(count(p,w,h,q,white)>=T*.4){r.kind='covered';r.edgeClipped=true;continue;}}
   if(owner&&atColumn&&b.y0>=owner.bbox.y1-4)r.bodyOwnership=true;
   // A short standalone row of text-side ink is not an emoji or a control.
   const shortBox={...b,x0:Math.max(0,Math.floor(X-4)),x1:Math.min(w,b.x1)};
-  if(owner&&atColumn&&valid(shortBox)&&shortBox.x1-shortBox.x0<T*2.5&&count(p,w,h,shortBox,white)>=4){r.shortVerified=true;r.textLeft=Math.max(r.textLeft??0,shortBox.x0);}
+  if(owner&&atColumn&&valid(shortBox)&&!r.mention&&!r.bullet){
+   let l=w,z=-1,n=0;visit(p,w,h,shortBox,(c,x)=>{if(white(c)){l=Math.min(l,x);z=Math.max(z,x);n++;}});
+   if(n>=4&&l<=X+T*.45&&z-l<=T*2.5&&z>=l){r.shortVerified=true;r.textLeft=Math.max(r.textLeft??0,shortBox.x0);r.textRight=Math.min(r.textRight??w,z+5);}
+  }
   // Forwarded source card: observed label plus a vertical neutral bar left of
   // indented text. Keep the literal label and source channel, no attribution guess.
   const railX=Math.round(X+T*.1),q={x0:Math.max(0,railX-Math.round(T*.16)),x1:Math.min(w,railX+Math.round(T*.16)),y0:b.y0,y1:b.y1};
@@ -135,12 +148,12 @@ export function missingFirstBodies(rows,p,w,h,column,limit=8){
  if(!column||!p||p.length!==w*h*4)return [];
  const T=heightEstimate(rows,w,h),X=Math.max(0,Math.floor(column.x-4)),out=[];
  const heads=rows.filter(r=>['header','mixed'].includes(r.kind)&&valid(r.bbox)&&parseDiscordTimestamp(r.text??'',{allowBare24:true}));
- for(const head of heads){if(out.length>=limit)break;if(head.kind==='mixed'||head.omitEdge)continue;const start=Math.max(0,Math.floor(head.bbox.y1)),end=Math.min(h,Math.ceil(start+T*1.6),...heads.filter(r=>r.bbox.y0>start).map(r=>r.bbox.y0));if(end-start<T*.3)continue;
+ for(const head of heads){if(out.length>=limit)break;if(head.omitEdge||head.kind==='mixed')continue;const start=Math.max(0,Math.floor(head.bbox.y1)),end=Math.min(h,Math.ceil(start+T*1.6),...heads.filter(r=>r.bbox.y0>start).map(r=>r.bbox.y0));if(end-start<T*.3)continue;
   const n=new Uint16Array(end-start);for(let y=start;y<end;y++)for(let x=X;x<Math.min(w,X+Math.ceil(T*4));x++)if(white(rgb(p,w,x,y)))n[y-start]++;
-  const rs=bands(n,1,Math.max(2,Math.round(T*.18)));for(const [a,z] of rs){const y0=start+a,y1=start+z;if(y1-y0<T*.20||y1-y0>T*1.3||y0-start>T*.7)continue;
-   if(rows.some(r=>r!==head&&!['covered','graphic'].includes(r.kind)&&valid(r.bbox)&&ov({y0,y1},r.bbox)>=(y1-y0)*.30))continue;
+  const rs=bands(n,1,Math.max(2,Math.round(T*.26)));for(const [a,z] of rs){const y0=start+a,y1=start+z;if(y1-y0<T*.14||y1-y0>T*1.3||y0-start>T*.7)continue;
+   if(rows.some(r=>r!==head&&!['covered','graphic'].includes(r.kind)&&valid(r.bbox)&&r.bbox.x1>X+2&&ov({y0,y1},r.bbox)>=(y1-y0)*.50))continue;
    let x1=X,inkN=0;visit(p,w,h,{x0:X,x1:w,y0,y1},(c,x)=>{if(white(c)){x1=Math.max(x1,x+1);inkN++;}});
-   if(inkN<4||x1-X<3||x1-X>T*8)continue;const b={x0:X,x1:Math.min(w,x1+4),y0:Math.max(start,y0-2),y1:Math.min(end,y1+2)};
+   if(inkN<4||x1-X<3||x1-X>T*8)continue;const b={x0:X,x1:Math.min(w,x1+Math.max(4,Math.ceil(T*.12))),y0:Math.max(start,y0-Math.ceil(T*.10)),y1:Math.min(end,y1+Math.ceil(T*.10))};
    if(graphicBox(b,p,w,h,column,T))continue;
    out.push({kind:'body',bbox:b,text:'',shortVerified:true,bodyOwnership:true,recoveredBody:true,textLeft:X,reason:'E41: visible first body missing from OCR'});break;
   }
