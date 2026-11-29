@@ -4,6 +4,31 @@ import {stitchPlan} from './stitch-plan.mjs?v=f1';
 const $=id=>document.getElementById(id);
 let running=false;
 const stripEvidence=new WeakMap();
+// Estimate the text edge from repeated bright avatar bands and aligned text ink.
+function layoutX(ctx,w,h){
+ const fallback=Math.round(w*.115), limit=Math.round(w*.24),d=ctx.getImageData(0,0,limit,h).data;
+ const hist=new Uint32Array(limit);
+ for(let y=0;y<h;y++)for(let j=0;j<limit;j++){const k=(y*limit+j)*4;if(Math.max(d[k],d[k+1],d[k+2])>105)hist[j]++;}
+ let best=fallback,score=0;
+ for(let j=Math.round(w*.045);j<Math.round(w*.16);j++){
+  let left=0,right=0;const n=Math.max(3,Math.round(w*.006));
+  for(let k=1;k<=n;k++){left+=hist[j-k];right+=hist[j+k];}
+  if(right>h*.025*n&&right-left>score){score=right-left;best=j-2;}
+ }
+ return score>h*.012*Math.max(3,Math.round(w*.006))?Math.max(1,best):fallback;
+}
+function miniAvatarBoxes(ctx,x,h,replies){
+ const w=Math.round(x*.55),out=[];
+ for(const a of replies){
+  const top=Math.max(0,Math.round(a.y-x*.23)),bottom=Math.min(h,Math.round(a.y+x*.23));
+  const d=ctx.getImageData(x,top,w,bottom-top).data,cols=[];
+  for(let j=0;j<w;j++){let n=0;for(let y=0;y<bottom-top;y++){const k=(y*w+j)*4;if(Math.max(d[k],d[k+1],d[k+2])>90)n++;}cols.push(n);}
+  let first=cols.findIndex(n=>n>=3);if(first<0||first>x*.09)continue;
+  let end=first;while(end<w&&cols[end]>=2)end++;
+  if(end-first<x*.18||end-first>x*.40||end+3>=w||cols.slice(end,end+3).some(n=>n>=2))continue;
+  out.push({x:0,y:top,end:bottom,width:end});
+ }return out;
+}
 
 // Avatar evidence is session-local. Similarity clusters are session-local; conflicting repeated names never override.
 function avatarRows(ctx,w,h,x){
@@ -101,7 +126,7 @@ function structuredLines(data,avatars,registry,x,replies=[]){
  if(!lines.length)return {rows:[{text:String(data.text||'').trim()}],headers};
  for(const l of lines){
   const t=String(l.text||'').trim(), row={text:t,kind:'body',y:l.bbox.y0,x:l.bbox.x0,end:l.bbox.y1};rows.push(row);
-  const m=t.match(/^(.*?)\s+(\d{1,2}\/\d{1,2}\/\d{2,4},?\s*\d{1,2}:\d{2}.*)$/);
+  const m=t.match(/^(.*?)\s+(\d{1,2}\/\d{1,2}\/\d{2,4}(?:\s*BE)?[,]?\s*\d{1,2}:\d{2}.*)$/);
   if(!m)continue;
   row.kind='header-candidate';
   const candidates=avatars.filter(a=>!used.has(a)&&Math.abs(a.y-l.bbox.y0)<x*.30);
@@ -117,7 +142,7 @@ function structuredLines(data,avatars,registry,x,replies=[]){
   group.samples.push(key);
   const confidence=Number(l.confidence)||0;
   if(name){const vote=group.votes.get(name)||{count:0,sum:0};vote.count++;vote.sum+=confidence;group.votes.set(name,vote);}
-  Object.assign(row,{kind:'header',near:!!near,group,name,suffix:m[2],distance:best?.d??null,confidence,anchor:{avatarY:candidates[0].y,headerY:l.bbox.y0,avatarEnd:candidates[0].end}});
+  Object.assign(row,{kind:'header',username:name,timestamp:m[2],near:!!near,group,name,suffix:m[2],distance:best?.d??null,confidence,anchor:{avatarY:candidates[0].y,headerY:l.bbox.y0,avatarEnd:candidates[0].end}});
  }
  // Visual reply evidence takes precedence over text heuristics.
  for(const a of replies){const head=rows.find(r=>r.kind==='header'&&r.y>=a.end-x*.15&&r.y<=a.end+x*.65);if(!head)continue;for(const r of rows){if(r.kind==='body'&&r.y>=a.y-x*.22&&r.y<head.y)r.kind='reply-visual';}}
@@ -174,17 +199,17 @@ function safeCut(a,b,shift,start){
 function show(c,start,end,label){
  const height=end-start;if(height<=0)return;
  const section=document.createElement('section'),p=document.createElement('p');
- const x=Math.round(c.width*.115),ctx=c.getContext('2d');
+ const ctx=c.getContext('2d'),x=layoutX(ctx,c.width,c.height);
  const avatars=avatarRows(ctx,c.width,c.height,x).filter(a=>a.y>=start&&a.y<end).map(a=>({...a,y:a.y-start,end:a.end-start}));
  const replies=replyAnchors(ctx,x,c.height).filter(a=>a.y>=start&&a.y<end).map(a=>({y:a.y-start,end:a.end-start}));
- stripEvidence.set(section,{avatars,replies});p.textContent=label;section.append(p);
+ stripEvidence.set(section,{avatars,replies,x});p.textContent=label;section.append(p);
  // Encode each retained strip independently; release the full-size canvas.
  const strip=document.createElement('canvas');strip.width=c.width;strip.height=height;strip.getContext('2d').drawImage(c,0,start,c.width,height,0,0,c.width,height);
  const img=document.createElement('img');img.style.cssText='display:block;width:100%;height:auto';img.alt=label;img.src=strip.toDataURL('image/png');section.append(img);$('preview').append(section);strip.width=1;strip.height=1;
 }
 $('run').onclick=async()=>{
- const files=Array.from($('files').files);if(files.length<2||files.length>20){$('status').textContent='เลือก 2–20 ภาพ';return;}
- $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F2.8 Ignore zone preview'];
+ const files=Array.from($('files').files);if(files.length<1||files.length>20){$('status').textContent='เลือก 1–20 ภาพ';return;}
+ $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F2.11 Adaptive zone preview'];
  try{
   for(let i=0;i<files.length;i++){
    const next=await decode(files[i]);report.push('ภาพ '+(i+1)+': '+next.canvas.width+'×'+next.canvas.height+' crop='+next.cropped);
@@ -217,11 +242,11 @@ $('ocr').onclick=async()=>{
    const img=strips[i].querySelector('img');await img.decode();
    const c=document.createElement('canvas');c.width=img.naturalWidth;c.height=img.naturalHeight;
    const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(img,0,0);
-   const x=Math.round(c.width*.115), h=c.height;
-   const local=avatarRows(ctx,c.width,h,x), evidence=stripEvidence.get(strips[i]);
+   const evidence=stripEvidence.get(strips[i]),x=evidence?.x||layoutX(ctx,c.width,c.height), h=c.height;
+   const local=avatarRows(ctx,c.width,h,x);
    const avatars=local.map(a=>{const matches=(evidence?.avatars||[]).filter(b=>Math.abs(a.y-b.y)<x*.18);return matches.length===1?matches[0]:a;});
    const replies=evidence?.replies||replyAnchors(ctx,x,h);
-   const reactions=reactionBoxes(ctx,x,h,c.width);
+   const reactions=reactionBoxes(ctx,x,h,c.width),miniAvatars=miniAvatarBoxes(ctx,x,h,replies);
    const visual=ctx.getImageData(0,0,x,h).data;
    const bands=[];let start=-1;
    for(let y=0;y<=h;y++){let count=0;if(y<h)for(let j=0;j<x;j++){const k=(y*x+j)*4;if(Math.max(visual[k],visual[k+1],visual[k+2])>85)count++;}
@@ -231,12 +256,12 @@ $('ocr').onclick=async()=>{
    const textCanvas=document.createElement('canvas');textCanvas.width=c.width-x;textCanvas.height=h;
    textCanvas.getContext('2d').drawImage(c,x,0,c.width-x,h,0,0,c.width-x,h);
    const maskCtx=textCanvas.getContext('2d');maskCtx.fillStyle='rgb(26,26,30)';
-   for(const b of reactions)maskCtx.fillRect(b.x,b.y,b.width,b.end-b.y);
-   const preview=document.createElement('details'),label=document.createElement('summary'),masked=document.createElement('img');label.textContent='Mask preview · '+reactions.length+' ignore zones';masked.style.cssText='display:block;width:100%;height:auto';masked.src=textCanvas.toDataURL('image/png');preview.append(label,masked);strips[i].querySelector('details')?.remove();strips[i].append(preview);
+   for(const b of [...reactions,...miniAvatars])maskCtx.fillRect(b.x,b.y,b.width,b.end-b.y);
+   const preview=document.createElement('details'),label=document.createElement('summary'),masked=document.createElement('img');label.textContent='Mask preview · '+(reactions.length+miniAvatars.length)+' ignore zones';masked.style.cssText='display:block;width:100%;height:auto';masked.src=textCanvas.toDataURL('image/png');preview.append(label,masked);strips[i].querySelector('details')?.remove();strips[i].append(preview);
    let result;try{result=await worker.recognize(textCanvas,{}, {blocks:true,text:true});}finally{c.width=c.height=textCanvas.width=textCanvas.height=1;}
    const structured=structuredLines(result.data,avatars,registry,x,replies);
    // Reaction pixels are excluded before OCR; do not discard any recognized text by pattern.
-   audit.push({strip:i+1,textX:x,height:h,visualBands:bands,replyAnchors:replies,reactionBoxes:reactions,avatarCandidates:avatars.length,headers:structured.headers,reused:0,registrySize:registry.length,chars:structured.rows.map(r=>r.text).join('\n').length});
+   audit.push({strip:i+1,textX:x,height:h,visualBands:bands,replyAnchors:replies,reactionBoxes:reactions,miniAvatarBoxes:miniAvatars,avatarCandidates:avatars.length,headers:structured.headers,reused:0,registrySize:registry.length,chars:structured.rows.map(r=>r.text).join('\n').length});
    $('status').textContent=$('status').textContent.split('\nOCR audit:')[0]+'\nOCR audit: '+JSON.stringify(audit);
    const raw=structured.rows.map(r=>r.text).join('\n');
    if(i&&strips[i-1].textContent.includes('รอยต่อไม่ปลอดภัย'))parts.push('[รอยต่อไม่ยืนยัน — อาจมีข้อความซ้ำ]');
@@ -248,7 +273,7 @@ $('ocr').onclick=async()=>{
   for(let i=0;i<batches.length;i++){
    const b=batches[i],resolved=resolveRows(b.rows.map((r,j,arr)=>r.kind==='reply-visual'?{...r,text:(arr[j-1]?.kind==='reply-visual'?'  ':'> Reply: ')+r.text}:r));
    parts[b.index]=resolved.text||parts[b.index];audit[i].reused=resolved.reused;
-   audit[i].structure=b.rows.map((r,index)=>({index,kind:r.kind||'unknown',y:r.y,x:r.x})).filter(r=>r.kind!=='body');
+   audit[i].structure=b.rows.map((r,index)=>({index,kind:r.kind||'unknown',y:r.y,x:r.x,username:r.username,timestamp:r.timestamp})).filter(r=>r.kind!=='body');
    audit[i].groups=b.rows.filter(r=>r.group).map(r=>({id:r.group.id,distance:r.distance,confidence:r.confidence,anchor:r.anchor,near:r.near}));
   }
   $('output').value=parts.join('\n');
