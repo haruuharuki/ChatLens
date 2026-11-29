@@ -13,7 +13,7 @@ function avatarRows(ctx,w,h,x){
   if(n>=x*.12){if(start<0)start=y;last=y;}
   if(start>=0&&(y-last>5||y===h-1)){
    const height=last-start+1;
-   if(height>=x*.43&&height<=x*1.15&&start>3&&last<h-4){
+   if(height>=x*.43&&height<=x*1.15&&last<h-4){
     let key=[];for(let a=0;a<6;a++)for(let b=0;b<6;b++){
      const yy=Math.min(last,Math.round(start+(a+.5)*height/6)),xx=Math.floor((b+.5)*x*.82/6),k=(yy*x+xx)*4;
      key.push(...[d[k],d[k+1],d[k+2]].map(v=>v/255));
@@ -27,15 +27,15 @@ function distance(a,b){
 }
 function structuredLines(data,avatars,registry,x){
  const lines=(data.blocks||[]).flatMap(b=>(b.paragraphs||[]).flatMap(p=>p.lines||[])).sort((a,b)=>a.bbox.y0-b.bbox.y0);
- const rows=[];let headers=0;
+ const rows=[];let headers=0;const used=new Set();
  if(!lines.length)return {rows:[{text:String(data.text||'').trim()}],headers};
  for(const l of lines){
   const t=String(l.text||'').trim(), row={text:t};rows.push(row);
   const m=t.match(/^(.*?)\s+(\d{1,2}\/\d{1,2}\/\d{2,4},?\s*\d{1,2}:\d{2}.*)$/);
   if(!m)continue;
-  const candidates=avatars.filter(a=>Math.abs(a.y-l.bbox.y0)<x*.30);
+  const candidates=avatars.filter(a=>!used.has(a)&&Math.abs(a.y-l.bbox.y0)<x*.30);
   if(candidates.length!==1)continue;
-  headers++;
+  headers++;used.add(candidates[0]);
   const key=candidates[0].key,name=m[1].trim();
   const ranked=registry.map((g,i)=>({i,d:Math.max(...g.samples.map(k=>distance(k,key)))})).sort((a,b)=>a.d-b.d);
   const best=ranked[0],second=ranked[1];
@@ -45,7 +45,7 @@ function structuredLines(data,avatars,registry,x){
   group.samples.push(key);
   const confidence=Number(l.confidence)||0;
   if(name){const vote=group.votes.get(name)||{count:0,sum:0};vote.count++;vote.sum+=confidence;group.votes.set(name,vote);}
-  Object.assign(row,{group,name,suffix:m[2],distance:best?.d??null,confidence});
+  Object.assign(row,{group,name,suffix:m[2],distance:best?.d??null,confidence,anchor:{avatarY:candidates[0].y,headerY:l.bbox.y0,avatarEnd:candidates[0].end}});
  }
  return {rows,headers};
 }
@@ -99,7 +99,7 @@ function show(c,start,end,label){
 }
 $('run').onclick=async()=>{
  const files=Array.from($('files').files);if(files.length<2||files.length>20){$('status').textContent='เลือก 2–20 ภาพ';return;}
- $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F2.3 Speaker clustering preview'];
+ $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F2.4 Visual anchor preview'];
  try{
   for(let i=0;i<files.length;i++){
    const next=await decode(files[i]);report.push('ภาพ '+(i+1)+': '+next.canvas.width+'×'+next.canvas.height+' crop='+next.cropped);
@@ -154,7 +154,7 @@ $('ocr').onclick=async()=>{
   for(let i=0;i<batches.length;i++){
    const b=batches[i],resolved=resolveRows(b.rows);
    parts[b.index]=resolved.text||parts[b.index];audit[i].reused=resolved.reused;
-   audit[i].groups=b.rows.filter(r=>r.group).map(r=>({id:r.group.id,distance:r.distance,confidence:r.confidence}));
+   audit[i].groups=b.rows.filter(r=>r.group).map(r=>({id:r.group.id,distance:r.distance,confidence:r.confidence,anchor:r.anchor}));
   }
   $('output').value=parts.join('\n');
   $('status').textContent=$('status').textContent.split('\nOCR audit:')[0]+'\nOCR audit: '+JSON.stringify(audit)+'\nCluster sizes: '+JSON.stringify(registry.map(g=>({id:g.id,samples:g.samples.length,votes:[...g.votes.values()].map(v=>v.count)})));
