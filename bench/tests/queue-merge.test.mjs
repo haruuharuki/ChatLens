@@ -34,3 +34,63 @@ test('same minute but different body stays separate even when viewport matches',
 test('failed/partial images are explicit boundaries and never bridged',()=>{const a=entry('A','1:49 PM',[line('same words',310)]),b=entry('A','1:49 PM',[line('same words',30)]);const r=mergeQueueRecords([done(0,[a]),{state:'partial',text:'partial only'},done(shift,[b])]);assert.equal(r.mergedMessages,0);assert.match(r.text,/ผลบางส่วน/);assert.equal(r.text.match(/same words/g).length,2);});
 test('exact name evidence can reuse a uniquely reliable observed spelling; conflicting names stay unchanged',()=>{const a=entry('Alpha','1:49 PM',[line('one',310)],{nameKey:'exact'});const b=entry('Alpba','1:50 PM',[line('two',30)],{nameKey:'exact',uncertain:true});const r=mergeQueueRecords([done(0,[a]),done(550,[b])]);assert.equal(r.nameLinks,1);assert.match(r.text,/\[Alpha\] - 1:50 PM/);assert.equal(b.speaker,'Alpba');const c=entry('Other','1:51 PM',[line('three',50)],{nameKey:'exact'});assert.equal(mergeQueueRecords([done(0,[a]),done(550,[b,c])]).nameLinks,0);});
 test('queue passes structured results through before releasing image-local state',async()=>{const a=done(0,[entry('A','1:49 PM',[line('same words',310)])]),b=done(shift,[entry('A','1:49 PM',[line('same words',30)])]);const r=await runImageQueue([a,b],{read:async x=>x});assert.equal(formatQueueTranscript(r).match(/same words/g).length,1);});
+test('E42 pixel overlap does not depend on an inferred text column',()=>{
+ const a=viewportEvidence(view(0),w,h),b=viewportEvidence(view(shift),w,h,null);
+ assert.equal(findViewportOverlap(a,b)?.shift,shift);
+});
+test('E42 short corrupted text with an aligned header uses the clean observation',()=>{
+ const a=entry('Alpha','10:03 AM',[line('นั้นง่',335)],{headerBox:box(305),atBottom:true,clockUncertain:true});
+ const b=entry('Alpha','10:03 PM',[line('นั่น',55)],{headerBox:box(25),atTop:true});
+ const r=mergeQueueRecords([done(0,[a]),done(shift,[b])]);
+ assert.equal(r.overlaps,1);assert.match(r.text,/10:03 PM\nนั่น$/);assert.equal(r.seams[0].reason,'aligned-physical-messages');
+});
+test('E42 separate edge-only orphan before the shared header cannot block an anchored seam',()=>{
+ const a=entry('Alpha','1:49 PM',[line('previous complete',282),line('short continuation',306)],{headerBox:box(240),atBottom:true});
+ const b=entry('Beta','1:50 PM',[line('shared short',365)],{headerBox:box(337),atBottom:true});
+ const orphan=entry(null,null,[line('bad clip',0,{omitEdge:true,edge:true}),line('short continuation',26)],{atTop:true,uncertain:true,date:null});
+ const next=entry('Beta','1:50 PM',[line('shared short',85)],{headerBox:box(57),atTop:true});
+ const r=mergeQueueRecords([done(0,[a,b]),done(shift,[orphan,next])]);
+ assert.equal(r.overlaps,1);assert.equal(r.mergedMessages,2);assert.equal(r.text.match(/short continuation/g).length,1);assert.doesNotMatch(r.text,/bad clip/);
+});
+test('E42 unmatched complete text before an anchor is retained with explicit unresolved seam',()=>{
+ const a=entry('Alpha','1:49 PM',[line('shared',355)],{headerBox:box(325),atBottom:true});
+ const unknown=entry(null,null,[line('unique readable',12)],{uncertain:true,date:null});
+ const b=entry('Alpha','1:49 PM',[line('shared',75)],{headerBox:box(45),atTop:true});
+ const r=mergeQueueRecords([done(0,[a]),done(shift,[unknown,b])]);
+ assert.equal(r.overlaps,0);assert.equal(r.seams[0].reason,'unmatched-new-entry');assert.match(r.text,/unique readable/);
+});
+test('E42 separate explicitly occluded orphan in the overlap does not block a physical header',()=>{
+ const a=entry('Alpha','1:49 PM',[line('shared',340)],{headerBox:box(310),atBottom:true});
+ const junk=entry(null,null,[line('bad edge',370,{omitEdge:true,edge:true})],{uncertain:true,date:null});
+ const b=entry('Alpha','1:49 PM',[line('shared',60),line('complete next',90)],{headerBox:box(30),atTop:true});
+ const r=mergeQueueRecords([done(0,[a,junk]),done(shift,[b])]);assert.equal(r.overlaps,1);assert.equal(r.seams[0].omittedFragments,1);assert.match(r.text,/shared\ncomplete next/);assert.doesNotMatch(r.text,/bad edge/);
+});
+test('E42 diagnostic excludes text, name, raw hashes and image pixels',()=>{
+ const a=entry('PrivateAlias','1:49 PM',[line('private words',355)],{headerBox:box(325),atBottom:true});
+ const b=entry('DifferentAlias','1:49 PM',[line('private words',75)],{headerBox:box(45),atTop:true});
+ const r=mergeQueueRecords([done(0,[a]),done(shift,[b])]);assert.equal(r.seams[0].reason,'conflicting-observed-names');
+ assert.doesNotMatch(JSON.stringify(r.seams),/PrivateAlias|DifferentAlias|private words|"rows"|"strips"|hash|"pixels"/i);
+});
+test('E42 chain retains rebased earlier lines when shared message crosses two seams',()=>{
+ const a=entry('Alpha','1:49 PM',[line('first',285),line('middle',320)],{headerBox:box(255),atBottom:true});
+ const b=entry('Alpha','1:49 PM',[line('first',5),line('middle',40),line('later',325)],{atTop:true,atBottom:true});
+ const c=entry(null,null,[line('later',45),line('last',88)],{atTop:true,uncertain:true,date:null});
+ const r=mergeQueueRecords([done(0,[a]),done(shift,[b]),done(shift*2,[c])]);assert.equal(r.overlaps,2);assert.match(r.text,/first\nmiddle\nlater\nlast/);assert.equal(r.text.match(/later/g).length,1);
+});
+test('E42 contrast signatures corroborate a known offset, never create an offset alone',()=>{
+ const a=view(0),b=view(shift); // fade only the overlapping top rows
+ for(let y=0;y<75;y++)for(let x=0;x<w;x++){const i=(y*w+x)*4;for(let c=0;c<3;c++)b[i+c]=Math.round(b[i+c]*.38);}
+ const o=findViewportOverlap(viewportEvidence(a,w,h),viewportEvidence(b,w,h));
+ assert.equal(o?.shift,shift);assert.ok(o.relativeSupport>0);
+ const bad=view(550);assert.equal(findViewportOverlap(viewportEvidence(a,w,h),viewportEvidence(bad,w,h)),null);
+});
+test('E42 no name resolution is uncertain rather than an implicitly trusted raw OCR name',()=>{
+ const r=assembleTextTranscript([{kind:'header',bbox:box(20),text:'Alpha 11/26/26, 1:49 PM'},{kind:'body',bbox:box(55),text:'test body'}]);
+ const c=captureQueueEvidence(r,[],view(0),w,h,col);assert.equal(c.entries[1].uncertain,true);assert.equal(c.entries[1].clockUncertain,true);
+});
+test('E42 distinct confident named messages in an overlap are not silently discarded',()=>{
+ const a=entry('Alpha','1:49 PM',[line('shared',340)],{headerBox:box(310),atBottom:true});
+ const missing=entry('Unique','1:50 PM',[line('keep me',370)],{headerBox:box(350)});
+ const b=entry('Alpha','1:49 PM',[line('shared',60)],{headerBox:box(30),atTop:true});
+ const r=mergeQueueRecords([done(0,[a,missing]),done(shift,[b])]);assert.equal(r.unresolved,1);assert.match(r.text,/keep me/);
+});
