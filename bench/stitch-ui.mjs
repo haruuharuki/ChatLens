@@ -60,12 +60,22 @@ function nearName(a,b){
 // Find paired reaction pills using their dark fill and adjacent add-reaction button.
 // Require two wide filled horizontal runs across several rows; never mask isolated digits.
 function reactionBoxes(ctx,x,h,w){
- const width=Math.min(w-x,Math.round(x*3)),d=ctx.getImageData(x,0,width,h).data,out=[];
- const fill=(j,y)=>{const k=(y*width+j)*4,r=d[k],g=d[k+1],b=d[k+2];return (r>=34&&r<=53&&g>=34&&g<=55&&b>=38&&b<=76&&Math.abs(r-g)<=9);};
- const pairs=y=>{const runs=[];let a=-1;for(let j=0;j<=width;j++){if(j<width&&fill(j,y)){if(a<0)a=j;}else if(a>=0){if(j-a>=x*.28)runs.push([a,j]);a=-1;}}
- return runs.some((r,i)=>r[0]<x*.20&&r[1]-r[0]>=x*.65&&r[1]-r[0]<=x*1.65&&runs.slice(i+1).some(q=>q[0]-r[1]<=x*.23&&q[0]-r[1]>=x*.025&&q[1]-q[0]>=x*.48&&q[1]-q[0]<=x*1.05));};
- let a=-1,last=-1;
- for(let y=0;y<h;y++){if(pairs(y)){if(a<0)a=y;last=y;}if(a>=0&&(y-last>x*.42||y===h-1)){if(last-a>=x*.40&&last-a<=x*.95)out.push({y:Math.max(0,a-5),end:Math.min(h,last+6),x:0,width:Math.min(width,Math.round(x*2.65))});a=-1;}}
+ const width=Math.min(w-x,Math.round(x*4)),d=ctx.getImageData(x,0,width,h).data,out=[];
+ const neutral=i=>d[i*4]===41&&d[i*4+1]===41&&d[i*4+2]===46;
+ const selected=i=>d[i*4]===41&&d[i*4+1]===44&&d[i*4+2]===80;
+ const seen=new Uint8Array(width*h);
+ for(let i=0;i<seen.length;i++){
+  if(seen[i]||!neutral(i))continue;
+  const stack=[i];seen[i]=1;let l=width,r=0,t=h,b=0,n=0;
+  while(stack.length){const p=stack.pop(),j=p%width,y=Math.floor(p/width);l=Math.min(l,j);r=Math.max(r,j);t=Math.min(t,y);b=Math.max(b,y);n++;
+   for(const q of [j?p-1:-1,j+1<width?p+1:-1,p-width,p+width])if(q>=0&&q<seen.length&&!seen[q]&&neutral(q)){seen[q]=1;stack.push(q);}
+  }
+  const W=r-l+1,H=b-t+1;
+  if(W<x*.65||W>x*.9||H<x*.60||H>x*.78||l<x*.7||n<W*H*.55)continue;
+  let ink=0;for(let y=t+Math.round(x*.06);y<Math.min(h,t+Math.round(x*.14));y++)for(let j=0;j<l-5;j++){const p=y*width+j;if(neutral(p)||selected(p))ink++;}
+  if(ink<x*x*.045)continue;
+  out.push({x:0,y:Math.max(0,t-3),end:Math.min(h,b+4),width:Math.min(width,r+4)});
+ }
  return out;
 }
 function mergeFinal(registry,batches){
@@ -174,7 +184,7 @@ function show(c,start,end,label){
 }
 $('run').onclick=async()=>{
  const files=Array.from($('files').files);if(files.length<2||files.length>20){$('status').textContent='เลือก 2–20 ภาพ';return;}
- $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F2.7 Clean transcript preview'];
+ $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F2.8 Ignore zone preview'];
  try{
   for(let i=0;i<files.length;i++){
    const next=await decode(files[i]);report.push('ภาพ '+(i+1)+': '+next.canvas.width+'×'+next.canvas.height+' crop='+next.cropped);
@@ -220,9 +230,12 @@ $('ocr').onclick=async()=>{
    // Keep original preview and visual evidence; OCR only the text column.
    const textCanvas=document.createElement('canvas');textCanvas.width=c.width-x;textCanvas.height=h;
    textCanvas.getContext('2d').drawImage(c,x,0,c.width-x,h,0,0,c.width-x,h);
+   const maskCtx=textCanvas.getContext('2d');maskCtx.fillStyle='rgb(26,26,30)';
+   for(const b of reactions)maskCtx.fillRect(b.x,b.y,b.width,b.end-b.y);
+   const preview=document.createElement('details'),label=document.createElement('summary'),masked=document.createElement('img');label.textContent='Mask preview · '+reactions.length+' ignore zones';masked.style.cssText='display:block;width:100%;height:auto';masked.src=textCanvas.toDataURL('image/png');preview.append(label,masked);strips[i].querySelector('details')?.remove();strips[i].append(preview);
    let result;try{result=await worker.recognize(textCanvas,{}, {blocks:true,text:true});}finally{c.width=c.height=textCanvas.width=textCanvas.height=1;}
    const structured=structuredLines(result.data,avatars,registry,x,replies);
-   for(const r of structured.rows)if(r.kind==='reaction-candidate'&&reactions.some(b=>r.y>=b.y&&r.end<=b.end&&r.x<b.width))r.kind='reaction-visual';
+   // Reaction pixels are excluded before OCR; do not discard any recognized text by pattern.
    audit.push({strip:i+1,textX:x,height:h,visualBands:bands,replyAnchors:replies,reactionBoxes:reactions,avatarCandidates:avatars.length,headers:structured.headers,reused:0,registrySize:registry.length,chars:structured.rows.map(r=>r.text).join('\n').length});
    $('status').textContent=$('status').textContent.split('\nOCR audit:')[0]+'\nOCR audit: '+JSON.stringify(audit);
    const raw=structured.rows.map(r=>r.text).join('\n');
@@ -233,7 +246,7 @@ $('ocr').onclick=async()=>{
   $('raw-output').value=parts.join('\n');
   const merges=mergeFinal(registry,batches);
   for(let i=0;i<batches.length;i++){
-   const b=batches[i],resolved=resolveRows(b.rows.filter(r=>r.kind!=='reaction-visual').map((r,j,arr)=>r.kind==='reply-visual'?{...r,text:(arr[j-1]?.kind==='reply-visual'?'  ':'> Reply: ')+r.text}:r));
+   const b=batches[i],resolved=resolveRows(b.rows.map((r,j,arr)=>r.kind==='reply-visual'?{...r,text:(arr[j-1]?.kind==='reply-visual'?'  ':'> Reply: ')+r.text}:r));
    parts[b.index]=resolved.text||parts[b.index];audit[i].reused=resolved.reused;
    audit[i].structure=b.rows.map((r,index)=>({index,kind:r.kind||'unknown',y:r.y,x:r.x})).filter(r=>r.kind!=='body');
    audit[i].groups=b.rows.filter(r=>r.group).map(r=>({id:r.group.id,distance:r.distance,confidence:r.confidence,anchor:r.anchor,near:r.near}));
