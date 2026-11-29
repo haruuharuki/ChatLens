@@ -2,6 +2,7 @@ import {conversationCrop} from './d4-layout.mjs?v=e31';
 import {viewportEvidence} from './queue-merge.mjs?v=e43';
 import {stitchPlan} from './stitch-plan.mjs?v=f1';
 const $=id=>document.getElementById(id);
+let running=false;
 async function decode(file){
  const url=URL.createObjectURL(file);let raw;
  try{
@@ -40,7 +41,7 @@ function show(c,start,end,label){
 }
 $('run').onclick=async()=>{
  const files=Array.from($('files').files);if(files.length<2||files.length>20){$('status').textContent='เลือก 2–20 ภาพ';return;}
- $('run').disabled=true;$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F1.1 Safe Seam preview'];
+ $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F2 Safe Seam preview'];
  try{
   for(let i=0;i<files.length;i++){
    const next=await decode(files[i]);report.push('ภาพ '+(i+1)+': '+next.canvas.width+'×'+next.canvas.height+' crop='+next.cropped);
@@ -55,6 +56,30 @@ $('run').onclick=async()=>{
   }
   if(prev)show(prev.canvas,start,prev.canvas.height,'ภาพสุดท้าย');
  }catch(e){report.push('Error: '+String(e));}
- finally{if(prev){prev.canvas.width=1;prev.canvas.height=1;}$('status').textContent=report.join('\n');$('run').disabled=false;$('files').disabled=false;$('copy').disabled=false;}
+ finally{if(prev){prev.canvas.width=1;prev.canvas.height=1;}$('status').textContent=report.join('\n');$('run').disabled=false;$('files').disabled=false;$('copy').disabled=false;$('ocr').disabled=!$('preview').querySelector('img');}
 };
 $('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('status').textContent);}catch{const r=document.createRange();r.selectNodeContents($('status'));const s=getSelection();s.removeAllRanges();s.addRange(r);}};
+
+$('ocr').onclick=async()=>{
+ if(running)return;
+ const strips=[...$('preview').querySelectorAll('section')];if(!strips.length)return;
+ running=true;$('ocr').disabled=true;$('run').disabled=true;$('files').disabled=true;$('output').value='';
+ let worker;const parts=[];
+ try{
+  $('ocr-status').textContent='กำลังโหลด OCR ภาษาไทยและอังกฤษ…';
+  if(!window.Tesseract)await new Promise((resolve,reject)=>{const script=document.createElement('script');script.src='https://cdn.jsdelivr.net/npm/tesseract.js@6.0.1/dist/tesseract.min.js';script.onload=resolve;script.onerror=reject;document.head.append(script);});
+  worker=await window.Tesseract.createWorker('tha+eng',1,{});
+  for(let i=0;i<strips.length;i++){
+   $('ocr-status').textContent='กำลังอ่าน '+(i+1)+'/'+strips.length;
+   const img=strips[i].querySelector('img');await img.decode();
+   const result=await worker.recognize(img);
+   const raw=String(result.data.text||'').trim();
+   if(i&&strips[i-1].textContent.includes('รอยต่อไม่ปลอดภัย'))parts.push('[รอยต่อไม่ยืนยัน — อาจมีข้อความซ้ำ]');
+   parts.push(raw||'[อ่านข้อความในส่วนนี้ไม่ได้]');
+   $('output').value=parts.join('\n');
+  }
+  $('ocr-status').textContent='อ่านครบ '+strips.length+' ส่วน · ผล OCR ดิบ ยังไม่ได้จัดชื่อผู้พูด';
+ }catch(e){$('ocr-status').textContent='OCR ไม่สำเร็จ: '+String(e)+' · เก็บผลที่อ่านได้แล้ว';}
+ finally{try{if(worker)await worker.terminate();}finally{running=false;$('ocr').disabled=false;$('run').disabled=false;$('files').disabled=false;}}
+};
+$('copy-output').onclick=async()=>{try{await navigator.clipboard.writeText($('output').value);}catch{$('output').focus();$('output').select();}};
