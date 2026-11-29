@@ -11,7 +11,7 @@ export const MAX_BATCH_LINES=60;
 /** Select a spatially distributed sample of body-text lines, or all lines. */
 export function chooseBatchLines(lines,mode='sample12',max=MAX_BATCH_LINES){
  if(!Array.isArray(lines))return [];
- const valid=lines.map((line,index)=>({line,index})).filter(({line})=>line?.bbox&&String(line.text||'').trim());
+ const valid=lines.map((line,index)=>({line,index})).filter(({line})=>line?.bbox&&(String(line.text||'').trim()||line.recoveredBody));
  const body=valid.filter(({line})=>{
   if(line.kind && !['body','mixed'].includes(line.kind))return false;
   const text=String(line.text).trim();

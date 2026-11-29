@@ -35,7 +35,9 @@ export function chooseHeaderReading(row,raw){
 }
 function substantive(t){const s=scrub(t);return !!s&&s.length<=1200&&!EMPTY_ART.test(s)&&(/[\p{L}\p{N}]/u.test(s));}
 function isUI(s){return /^(?:#\s*[A-Za-z][\w-]*|\d{1,3}\s+Online\b|Message\s*#|\b(?:\d{1,2}:\d{2})\b\s*[5G]*)$/i.test(s);}
+const shortSign=s=>/^[?!…]+$/u.test(scrub(s));
 function baseBodyText(row,kind){
+ if(row.shortVerified&&!row.truth){const reads=[row.baseline,row.candidate,row.originalText??row.text].map(scrub).filter(Boolean);const signs=[...new Set(reads.filter(shortSign))];if(signs.length===1&&reads.every(t=>t===signs[0]||!substantive(t)))return signs[0];}
  if(typeof row.truth==='string'&&row.truth.trim())return scrub(row.truth);
  const c=scrub(row.candidate),base=scrub(row.baseline??row.text);
  // A highlighted mention is actual body text. Keep an observed complete
@@ -73,11 +75,12 @@ export function assembleTextTranscript(rows=[]){
  const output=[],warnings=[];let current=null,date=null,pendingReply=null,graphics=0;
  function flush(){if(!current)return;current.body=current.parts.join('\n').trim();delete current.parts;
    if(current.body||current.reply)output.push(current);current=null;}
- function pushBody(text,box,row){const s=scrub(text);if(!substantive(s)||isUI(s))return;
+ function pushBody(text,box,row){const s=scrub(text);if((!substantive(s)&&!(row?.shortVerified&&shortSign(s)))||(!row?.forwarded&&isUI(s)))return;
    if(!current){current={speaker:null,time:null,date,reply:null,parts:[],uncertain:true};}
-   if(current.lastY!==undefined&&box&&box.y0-current.lastY>180&&current.speaker){flush();current={speaker:null,time:null,date,reply:null,parts:[],uncertain:true};warnings.push('ข้อความแยกห่างจากหัวข้อความมาก จึงไม่เดาผู้พูด');}
+   if(current.lastY!==undefined&&box&&box.y0-current.lastY>180&&current.speaker&&!row?.bodyOwnership){flush();current={speaker:null,time:null,date,reply:null,parts:[],uncertain:true};warnings.push('ข้อความแยกห่างจากหัวข้อความมาก จึงไม่เดาผู้พูด');}
+   if(row?.forwardedLabel)current.forwarded=true;
    const paragraph=Boolean(row?.paragraphBefore&&current.parts.length);if(paragraph)current.parts.push('');
-   const line=row?.bullet&&row.bulletRead&&!row.truth?'- '+s:s;current.parts.push(line);(current.sourceLines??=[]).push({text:line,box,paragraph,edge:!!row?.edgePartial,omitEdge:!!row?.omitEdge});current.lastY=box?.y1;
+   const line=row?.bullet&&row.bulletRead&&!row.truth?'- '+s:s;current.parts.push(line);(current.sourceLines??=[]).push({text:line,box,paragraph,forwarded:!!row?.forwarded,edge:!!row?.edgePartial,omitEdge:!!row?.omitEdge});current.lastY=box?.y1;
  }
  for(let index=0;index<ordered.length;index++){
    const r=ordered[index];
@@ -96,17 +99,18 @@ export function assembleTextTranscript(rows=[]){
     if(chosen.uncertain&&!warnings.includes('ผลอ่านชื่อไม่ตรงกัน — ตรวจชื่อผู้พูดจากภาพต้นฉบับ'))warnings.push('ผลอ่านชื่อไม่ตรงกัน — ตรวจชื่อผู้พูดจากภาพต้นฉบับ');
    }
    if(head){
+     if(r.timestampResolution){const t=r.timestampResolution;head={...head,date:t.date,time:t.time};if(t.uncertain&&!warnings.includes('วันที่/เวลา OCR ขัดแย้ง — โปรดตรวจต้นฉบับ'))warnings.push('วันที่/เวลา OCR ขัดแย้ง — โปรดตรวจต้นฉบับ');}
      if(r.clippedName){head={...head,speaker:null};warnings.push('ชื่อผู้พูดถูกตัดขอบภาพ — ไม่เดาชื่อ');}
      flush();if(head.date&&head.date!==date){date=head.date;output.push({dateMarker:date});}current={speaker:head.speaker,time:head.time,date,reply:pendingReply,parts:[],uncertain:Boolean(r.clippedName),headerBox:r.bbox,lastY:r.bbox.y1};pendingReply=null;
      const mixedBody=kind==='mixed'?(scrub(r.truth)||(!r.error&&r.bodyOnly!==false&&substantive(r.candidate)?(r.bodyOnly?selectBilingualText(r.candidate,r.baseline,r.baseline,{reconcileMarks:false}):scrub(r.candidate)):head.tail)):head.tail;
      const source=r.headerTailBox??(r.bodyBand?{...r.bbox,y0:r.bbox.y0+r.bodyBand.top,y1:r.bbox.y0+r.bodyBand.bottom}:r.bbox);
      if(mixedBody&&substantive(mixedBody)){
        if(!scrub(r.truth)&&hasBodyAlternative(ordered,index,source,mixedBody,bodyText))duplicateCount++;
-       else pushBody(mixedBody,r.bbox);
+       else pushBody(mixedBody,r.bbox,r);
      }
      continue;
    }
-   if(kind==='reply'){
+   if(kind==='reply'&&!r.mention){
      const reply=bodyText(r,kind);
      if(r.replyNameResolution?.uncertain&&r.replyBodyRead&&!warnings.includes('ชื่อใน Reply เชื่อมจากรูปตัวอักษรในภาพเดียวกัน — ยังต้องตรวจสอบ'))warnings.push('ชื่อใน Reply เชื่อมจากรูปตัวอักษรในภาพเดียวกัน — ยังต้องตรวจสอบ');
      // Only preview quotes, not normal mentions, can become reply notes.
@@ -126,10 +130,10 @@ export function assembleTextTranscript(rows=[]){
      // Unrecognized colored header is diagnostic, not chat body.
      continue;
    }
-   if(kind==='body'||kind==='mixed'||kind==='fragment'){
+   if(kind==='body'||kind==='mixed'||kind==='fragment'||r.mention){
      const text=bodyText(r,kind);
-     if(!text||isUI(text))continue;
-     if(kind==='fragment' && !THAI.test(text) && !/[A-Za-z]{3,}/.test(text) && !(/^[A-Za-z]{2}$/u.test(text)&&(scrub(r.truth).toLowerCase()===text.toLowerCase()||(!r.error&&scrub(r.candidate).toLowerCase()===text.toLowerCase()&&scrub(r.baseline??r.text).toLowerCase()===text.toLowerCase()))))continue;
+     if(!text||(!r.forwarded&&isUI(text)))continue;
+     if(kind==='fragment' && !(r.shortVerified&&shortSign(text)) && !THAI.test(text) && !/[A-Za-z]{3,}/.test(text) && !(/^[A-Za-z]{2}$/u.test(text)&&(scrub(r.truth).toLowerCase()===text.toLowerCase()||(!r.error&&scrub(r.candidate).toLowerCase()===text.toLowerCase()&&scrub(r.baseline??r.text).toLowerCase()===text.toLowerCase()))))continue;
      pushBody(text,r.bbox,r);
    }
  }

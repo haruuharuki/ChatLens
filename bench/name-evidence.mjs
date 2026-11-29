@@ -1,5 +1,5 @@
 /** Same visible username pixels, not account identity. Local and per image. */
-import {parseHeader,chooseHeaderReading} from './text-transcript.mjs?v=e31';
+import {parseHeader,chooseHeaderReading} from './text-transcript.mjs?v=e41';
 import {thaiMarkDominates} from './region-output.mjs?v=e31';
 const clean=s=>String(s??'').normalize('NFC').replace(/\s+/g,' ').trim();
 const valid=b=>b&&['x0','x1','y0','y1'].every(k=>Number.isInteger(b[k]))&&b.x1>b.x0&&b.y1>b.y0;
@@ -83,6 +83,7 @@ function localChoice(row,head,obs){
   const key=pipeKey(native),support=full.filter(f=>pipeKey(f.name)===key||pipeKey(f.name.replace(/^\d{1,2}\s+(?=[[(]\d)/u,''))===key);
   if(support.length>=2&&!full.some(f=>prefix(f.name)&&prefix(f.name)!==prefix(native)))return {speaker:native,reason:'structured-native-corroborated',uncertain:scaled!==native};
  }
+ if(row.nameEvidence?.isolated&&native&&native===scaled&&full.some(f=>f.name===native||f.name.endsWith(' '+native)||f.name.startsWith(native+' '))&&!full.some(f=>prefix(f.name)&&prefix(f.name)!==prefix(native)))return {speaker:native,reason:'isolated-geometry-agreement',uncertain:full.some(f=>f.name!==native)};
  const backed=tight.filter(t=>full.some(f=>f.name===t.name||f.name.startsWith(t.name+' ')));
  if(backed.length&&backed.every(t=>t.name===backed[0].name))return {speaker:backed[0].name,reason:'name-corroborated',uncertain:false};
  // A geometrically detected badge is not a license to remove arbitrary words.

@@ -1,8 +1,9 @@
 // E.2: local-only, bounded evidence. No canvas, screenshot, filename or raw pixels
 // survive the per-image read. Hashes are ephemeral and never enter safe reports.
-import {formatTextTranscript} from './text-transcript.mjs?v=e31';
+import {formatTextTranscript} from './text-transcript.mjs?v=e41';
 import {thaiMarkDominates} from './region-output.mjs?v=e31';
-import {corroboratedName} from './name-evidence.mjs?v=e31';
+import {corroboratedName} from './name-evidence.mjs?v=e41';
+import {mergeObservedTimestamp} from './e41-time.mjs?v=e41';
 const compact=s=>String(s??'').normalize('NFC').replace(/\u0e4d\u0e32/g,'\u0e33').replace(/\s+/gu,'');
 const plain=s=>compact(s).replace(/[\u0e31\u0e34-\u0e3a\u0e47-\u0e4e]/gu,'');
 const valid=b=>b&&[b.x0,b.x1,b.y0,b.y1].every(Number.isFinite)&&b.x1>b.x0&&b.y1>b.y0;
@@ -11,32 +12,31 @@ const hash=(h,v)=>Math.imul(h^v,16777619)>>>0;
 // Two independent accumulators; ignore empty scanlines and right-side floating UI.
 export function viewportEvidence(p,w,h,column){
  if(!p||p.length!==w*h*4||!column||w<100||h<100||h>4000)return null;
- const x0=Math.max(0,Math.floor(w*.15)),x1=Math.floor(w*.75),edge=Math.ceil(h*.66);
- const top=[],bottom=[];
- for(let y=0;y<h;y++){
-  if(y>=edge&&y<h-edge)continue;
-  let a=2166136261,b=0x9e3779b9,n=0;
-  for(let x=x0;x<x1;x++){
-   const i=(y*w+x)*4,on=Math.max(p[i],p[i+1],p[i+2])>=120;
-   if(on){n++;a=hash(a,x-x0+1);b=(Math.imul(b,31)+(x-x0+1))>>>0;}
-  }
-  if(n<10)continue;
-  const row=[y,a,b];if(y<edge)top.push(row);if(y>=h-edge)bottom.push(row);
- }
- return {w,h,top,bottom};
+ // Fixed x windows: adjacent images may infer slightly different columns.
+ // Multiple windows rescue an overlap when floating UI obscures the right.
+ const edge=Math.ceil(h*.66),windows=[[.10,.75],[.10,.40],[.20,.55],[.025,.33]];
+ const strips=windows.map(([l,r])=>{const x0=Math.floor(w*l),x1=Math.floor(w*r),top=[],bottom=[];
+  for(let y=0;y<h;y++){if(y>=edge&&y<h-edge)continue;let a=2166136261,b=0x9e3779b9,n=0;
+   for(let x=x0;x<x1;x++){const i=(y*w+x)*4;if(Math.max(p[i],p[i+1],p[i+2])>=120){n++;a=hash(a,x-x0+1);b=(Math.imul(b,31)+(x-x0+1))>>>0;}}
+   if(n<6)continue;const row=[y,a,b];if(y<edge)top.push(row);if(y>=h-edge)bottom.push(row);
+  }return {top,bottom};});
+ return {w,h,...strips[0],strips};
 }
 function uniqueRows(rows){const m=new Map();for(const [y,a,b] of rows){const k=a+':'+b;m.set(k,m.has(k)?null:y);}return m;}
 export function findViewportOverlap(a,b){
  if(!a||!b||a.w!==b.w)return null;
- const x=uniqueRows(a.bottom),y=uniqueRows(b.top),votes=new Map();
- for(const [k,i] of x){const j=y.get(k);if(i==null||j==null)continue;const shift=i-j;
-  if(Math.abs(shift)>=Math.max(a.h,b.h)-15)continue;
-  if(!votes.has(shift))votes.set(shift,[]);votes.get(shift).push(i);
+ const votes=new Map(),A=a.strips??[a],B=b.strips??[b];
+ for(let k=0;k<Math.min(A.length,B.length);k++){const x=uniqueRows(A[k].bottom),y=uniqueRows(B[k].top);
+  for(const [key,i] of x){const j=y.get(key);if(i==null||j==null)continue;const shift=i-j;if(shift<=0||shift>=a.h-15)continue;
+   if(!votes.has(shift))votes.set(shift,{rows:new Set(),windows:new Map()});const v=votes.get(shift);v.rows.add(i);v.windows.set(k,(v.windows.get(k)||0)+1);
+  }
  }
- const ranked=[...votes].sort((a,b)=>b[1].length-a[1].length),best=ranked[0];if(!best)return null;
- const [shift,ys]=best,span=Math.max(...ys)-Math.min(...ys)+1;
- if(shift<=0||shift>=a.h-15||ys.length<24||span<20||ys.length/span<.10||ys.length<(ranked[1]?.[1].length??0)*1.65)return null;
- return {shift,support:ys.length,from:Math.min(...ys),to:Math.max(...ys),end:Math.min(a.h,shift+b.h),rows:ys};
+ const ranked=[...votes].map(([shift,v])=>{const rows=[...v.rows].sort((a,b)=>a-b),span=rows.at(-1)-rows[0]+1,windows=[...v.windows.values()].filter(n=>n>=16).length;const end=Math.min(a.h,shift+b.h),eligible=Math.max(1,...A.map((r,k)=>Math.max(r.bottom.filter(q=>q[0]>=shift&&q[0]<end).length,B[k].top.filter(q=>q[0]+shift>=shift&&q[0]+shift<end).length)));const quality=rows.length/eligible;return {shift,rows,span,windows,support:rows.length,quality,score:(rows.length+windows*20)*Math.min(1,quality/.35)};}).filter(v=>v.support>=24&&v.span>=20&&v.support/v.span>=.10).sort((x,y)=>y.score-x.score);
+ const best=ranked[0];if(!best||best.quality<.18)return null;
+ // An isolated narrow-window hit cannot beat a competing shift. Require
+ // multiple independent x windows or a decisive legacy/full-window match.
+ if(best.score<(ranked[1]?.score??0)*1.35||best.windows<2&&best.support<(ranked[1]?.support??0)*1.65)return null;
+ return {...best,from:best.rows[0],to:best.rows.at(-1),end:Math.min(a.h,best.shift+b.h)};
 }
 // Exact same-size name glyph evidence, never fuzzy-match two similar names.
 export function nameKey(p,w,h,b){
@@ -56,10 +56,10 @@ export function captureQueueEvidence(result,rows,p,w,h,column){
  const entries=result.entries.map(e=>{
   if(e.dateMarker)return {dateMarker:e.dateMarker};
   const head=e.headerBox&&rows.find(r=>r.bbox?.y0===e.headerBox.y0&&r.bbox?.x0===e.headerBox.x0&&['header','mixed'].includes(r.kind));
-  const lines=(e.sourceLines??[]).map(l=>({text:l.text,box:box(l.box),paragraph:!!l.paragraph,
+  const lines=(e.sourceLines??[]).map(l=>({text:l.text,box:box(l.box),paragraph:!!l.paragraph,forwarded:!!l.forwarded,
    omitEdge:!!l.omitEdge,edge:!!l.edge||!!l.box&&(l.box.y0<=2||l.box.y1>=h-4),
    side:!!l.box&&l.box.x0>w*.82&&l.box.y0>h*.7&&l.box.x1-l.box.x0<w*.12}));
-  return {speaker:e.speaker,time:e.time,date:e.date,reply:e.reply,body:e.body,uncertain:!!e.uncertain||!!head?.nameResolution?.uncertain,
+  return {speaker:e.speaker,time:e.time,date:e.date,reply:e.reply,body:e.body,uncertain:!!e.uncertain||!!head?.nameResolution?.uncertain,clockUncertain:!!head?.timestampResolution?.uncertain,timestampObservations:head?.timestampObservations??[],
    headerBox:box(e.headerBox),clippedName:!!head?.clippedName,nameObservations:head&&!head.clippedName?(head.nameObservations??[]):[],nameKey:head&&!head.clippedName?nameKey(p,w,h,head.nameROI):null,lines,
    atTop:!!lines[0]?.box&&lines[0].box.y0<h*.22,atBottom:!!lines.at(-1)?.box&&lines.at(-1).box.y1>h*.82};
  });
@@ -71,29 +71,42 @@ function similarity(a,b){const x=Array.from(plain(a)),y=Array.from(plain(b));if(
  return 1-dp[y.length]/Math.max(x.length,y.length);
 }
 function aligned(a,b,shift){if(!a||!b)return false;const h=Math.min(a.y1-a.y0,b.y1-b.y0),dy=Math.min(a.y1,b.y1+shift)-Math.max(a.y0,b.y0+shift);return dy>=h*.60&&Math.abs(a.y0-b.y0-shift)<=Math.max(8,h*.65);}
-function paired(a,b,overlap){
+const support=(box,o)=>box?o.rows.filter(v=>v>=box.y0&&v<box.y1).length:0;
+function lineAligned(x,y,o){return !x.side&&!y.side&&aligned(x.box,y.box,o.shift)&&support(x.box,o)>=4;}
+function paired(a,b,o){
+ const header=aligned(a.headerBox,b.headerBox,o.shift)&&support(a.headerBox,o)>=10;
+ const exactName=!!a.nameKey&&a.nameKey===b.nameKey;
+ const line=a.lines.some(x=>b.lines.some(y=>lineAligned(x,y,o)&&similarity(x.text,y.text)>=.76));
+ const visualLine=a.lines.some(x=>b.lines.some(y=>lineAligned(x,y,o)&&Math.abs(x.box.x0-y.box.x0)<=Math.max(30,(x.box.y1-x.box.y0)*1.2)));
+ const nameConflict=a.speaker&&b.speaker&&a.speaker!==b.speaker&&!a.uncertain&&!b.uncertain&&!exactName;
+ if(nameConflict)return false;
+ if(header&&(line||visualLine||exactName&&support(a.headerBox,o)>=18))return true;
+ // No header on the next page: align visible body pixels + text to prior
+ // message; never attach a separately timed or different header by similarity.
+ if(!a.headerBox||!b.headerBox)return line&&!(a.time&&b.time&&a.time!==b.time)&&!(a.date&&b.date&&a.date!==b.date);
  if(a.date&&b.date&&a.date!==b.date||a.time&&b.time&&a.time!==b.time)return false;
- if(a.speaker&&b.speaker&&a.speaker!==b.speaker&&!a.uncertain&&!b.uncertain&&(!a.nameKey||a.nameKey!==b.nameKey))return false;
- return a.lines.some(x=>!x.side&&b.lines.some(y=>!y.side&&aligned(x.box,y.box,overlap.shift)&&similarity(x.text,y.text)>=.76&&overlap.rows.filter(v=>v>=x.box.y0&&v<x.box.y1).length>=4));
+ if(a.speaker&&b.speaker&&a.speaker!==b.speaker&&!a.uncertain&&!b.uncertain&&!exactName)return false;
+ return line&&aligned(a.headerBox,b.headerBox,o.shift);
 }
 function joinMessage(a,b,o){
  const used=new Set(),out=[];let recovered=0;
  for(const x of a.lines){
-  const i=b.lines.findIndex((y,i)=>!used.has(i)&&!x.side&&!y.side&&aligned(x.box,y.box,o.shift)&&similarity(x.text,y.text)>=.76);
+  const i=b.lines.findIndex((y,i)=>!used.has(i)&&lineAligned(x,y,o)&&(similarity(x.text,y.text)>=.76||support(x.box,o)>=8&&Math.abs(x.box.x0-y.box.x0)<=Math.max(30,(x.box.y1-x.box.y0)*1.2)));
   if(i>=0){used.add(i);const y=b.lines[i];
    // A boundary-obscured reading is replaced only by a matching complete line.
    const preferB=(x.omitEdge&&!y.omitEdge)||(!y.omitEdge&&((a.atBottom&&!y.edge&&b.atTop)||(x.edge&&!y.edge)));
    if(preferB&&x.text!==y.text)recovered++;
    out.push({... (preferB?y:x),box:x.box,paragraph:x.paragraph||y.paragraph});
-  }else if(!(x.side&&a.atBottom&&b.atTop&&x.box.y0>=o.shift&&x.box.y1<=o.end)){out.push(x);}
+  }else if(!((x.side||x.omitEdge)&&a.atBottom&&b.atTop&&x.box&&x.box.y0>=o.shift&&x.box.y1<=o.end)){out.push(x);}
  }
- for(let i=0;i<b.lines.length;i++)if(!used.has(i)){const y=b.lines[i];out.push({...y,box:y.box?{...y.box,y0:y.box.y0+o.shift,y1:y.box.y1+o.shift}:null});recovered++;}
+ for(let i=0;i<b.lines.length;i++)if(!used.has(i)){const y=b.lines[i];if(y.omitEdge&&y.box&&y.box.y1+o.shift<=o.end)continue;out.push({...y,box:y.box?{...y.box,y0:y.box.y0+o.shift,y1:y.box.y1+o.shift}:null});recovered++;}
  out.sort((x,y)=>(x.box?.y0??0)-(y.box?.y0??0));
  const body=out.map((l,i)=>(i&&l.paragraph?'\n':'')+l.text).join('\n');
- const author=(!a.speaker||a.clippedName)&&b.speaker||a.uncertain&&b.speaker&&!b.uncertain?b:a;
+ const author=(!a.speaker||a.clippedName)&&b.speaker||a.uncertain&&b.speaker&&!b.uncertain||a.atBottom&&b.atTop&&b.speaker&&!b.clippedName&&b.headerBox?b:a;
+ const clock=mergeObservedTimestamp(a,b);
  // If a complete aligned header supersedes a clipped one, keep its observed
  // name evidence as well; never assume a spelling from body similarity alone.
- return {entry:{...a,speaker:author.speaker,time:a.time??b.time,date:a.date??b.date,reply:a.reply??b.reply,body,sourceLines:out,uncertain:author.uncertain,nameKey:author.nameKey,nameObservations:author.nameObservations,clippedName:author.clippedName,lines:out},recovered};
+ return {entry:{...a,speaker:author.speaker,...clock,timestampObservations:[...(a.timestampObservations??[]),...(b.timestampObservations??[])],reply:a.reply??b.reply,body,sourceLines:out,uncertain:author.uncertain,nameKey:author.nameKey,nameObservations:author.nameObservations,clippedName:author.clippedName,headerBox:author===b&&b.headerBox?{...b.headerBox,y0:b.headerBox.y0+o.shift,y1:b.headerBox.y1+o.shift}:a.headerBox,lines:out},recovered};
 }
 function unifyNames(results){
  const groups=new Map();for(const r of results)if(r.state==='done'&&r.records)for(const e of r.records.entries){if(!e.nameKey||!e.speaker)continue;if(!groups.has(e.nameKey))groups.set(e.nameKey,[]);groups.get(e.nameKey).push(e);}
@@ -137,6 +150,7 @@ export function mergeQueueRecords(results){
    const a=old[j],b=next[j],idx=active.lastIndexOf(a.output??a),m=joinMessage(a.output??a,b,o);stats.recoveredLines+=m.recovered;
    // Rebase accumulated lines into the newest image's coordinate frame.
    m.entry.lines=m.entry.lines.map(l=>({...l,box:l.box?{...l.box,y0:l.box.y0-o.shift,y1:l.box.y1-o.shift}:null}));
+   if(m.entry.headerBox)m.entry.headerBox={...m.entry.headerBox,y0:m.entry.headerBox.y0-o.shift,y1:m.entry.headerBox.y1-o.shift};
    m.entry.atTop=b.atTop;m.entry.atBottom=b.atBottom;
    if(idx>=0)active[idx]=m.entry;
    merged.push({...b,output:m.entry});
