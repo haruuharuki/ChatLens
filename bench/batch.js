@@ -39,6 +39,11 @@ function renderQueue(){
  $('start').textContent=multi?`อ่าน ${queueFiles.length} ภาพตามลำดับ`:'เริ่มอ่านบทสนทนา';
  $('queue-copy-safe').disabled=queueActive||!queueResults.some(r=>r.diagnostic);
  $('queue-copy-inspector').disabled=queueActive||!queueResults.some(r=>r.inspector);
+ const picker=$('inspector-image'),previous=picker.value;
+ picker.replaceChildren();
+ queueResults.forEach((r,i)=>{if(!r.inspector)return;const option=document.createElement('option');option.value=String(i);option.textContent='ภาพ '+(i+1);picker.append(option);});
+ if([...picker.options].some(o=>o.value===previous))picker.value=previous;
+ picker.disabled=$('queue-copy-inspector').disabled;
  if(!multi)return;
  const states={pending:'รออ่าน',reading:'กำลังอ่าน',done:'อ่านเสร็จ',partial:'อ่านได้บางส่วน',failed:'อ่านไม่สำเร็จ',cancelled:'หยุดแล้ว'};
  queueFiles.forEach((file,i)=>{
@@ -611,8 +616,11 @@ $('transcript-text').addEventListener('input',()=>{transcriptEdited=true;});
 $('transcript-refresh').addEventListener('click',()=>{transcriptEdited=false;if(queueFiles.length>1)showQueueTranscript(true);else refreshTranscript(true);});
 $('queue-copy-inspector').addEventListener('click',()=>{
  if(!window.confirm('รายงาน Inspector มีข้อความแชทจริง คัดลอกเพื่อส่งให้ผู้ที่ได้รับอนุญาตเท่านั้น ดำเนินการต่อหรือไม่?'))return;
- const {text,...stats}=mergeQueueRecords(queueResults);
- copyOrShow(JSON.stringify({version:'E.4.4a',images:queueResults.map((r,i)=>({image:i+1,state:r.state,diagnostic:r.diagnostic,inspector:r.inspector??null})),merge:stats,afterMerge:text},null,2));
+ const i=Number($('inspector-image').value),r=queueResults[i];if(!r?.inspector)return;
+ const p=r.inspector,{text,...stats}=mergeQueueRecords(queueResults);
+ const lines=p.detected.map(d=>[d.id,d.box,d.kind,d.reason,d.original,d.selected?1:0,d.baseline===d.original?null:d.baseline,d.candidate===d.baseline?null:d.candidate,d.variant,d.omitEdge?1:0,d.shortVerified?1:0,d.mention?1:0,d.error?1:0]);
+ const resolved=p.resolved.map(d=>[d.box,d.kind,d.nameResolution,d.timestampResolution,d.omitEdge?1:0]);
+ copyOrShow(['E.4.4b Inspector image '+(i+1)+'/'+queueResults.length,'canvas '+JSON.stringify(p.canvas),'columns: id,box,kind,reason,original,selected,baseline(diff),candidate(diff),variant,omit,short,mention,error',...lines.map(x=>JSON.stringify(x)),'resolved columns: box,kind,name,time,omit',...resolved.map(x=>JSON.stringify(x)),'BEFORE MERGE',p.beforeMerge,'SEAMS '+JSON.stringify(stats.seams?.filter(s=>s.from===i+1||s.to===i+1)??[])].join('\n'));
 });
 $('queue-copy-safe').addEventListener('click',()=>{const {text,...stats}=mergeQueueRecords(queueResults);copyOrShow('E.4.3 merge counts: '+JSON.stringify(stats)+'\n\n'+queueResults.map((r,i)=>`Image ${i+1}: ${r.state}\n${r.diagnostic}`).join('\n\n'));});
 renderQueue();
