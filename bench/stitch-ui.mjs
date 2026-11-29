@@ -3,6 +3,7 @@ import {viewportEvidence} from './queue-merge.mjs?v=e43';
 import {stitchPlan} from './stitch-plan.mjs?v=f1';
 const $=id=>document.getElementById(id);
 let running=false;
+const stripEvidence=new WeakMap();
 
 // Avatar evidence is session-local. Similarity clusters are session-local; conflicting repeated names never override.
 function avatarRows(ctx,w,h,x){
@@ -22,6 +23,25 @@ function avatarRows(ctx,w,h,x){
   }
  }return rows;
 }
+// Detect the horizontal arm and vertical stem of a Discord dark-mode reply connector.
+function replyAnchors(ctx,x,h){
+ const d=ctx.getImageData(0,0,x,h).data,out=[];
+ const match=(j,y)=>{if(j<0||j>=x||y<0||y>=h)return false;const k=(y*x+j)*4;return Math.abs(d[k]-71)<=5&&Math.abs(d[k+1]-72)<=5&&Math.abs(d[k+2]-81)<=5;};
+ for(let y=0;y<h;y++){
+  let start=-1;
+  for(let j=Math.floor(x*.25);j<=x;j++){
+   if(match(j,y)){if(start<0)start=j;continue;}
+   if(start>=0&&j-start>=x*.32&&j-start<=x*.85){
+    let best=0;
+    for(let k=Math.max(0,start-Math.round(x*.18));k<=start+2;k++){
+     let n=0;for(let yy=y+Math.round(x*.12);yy<Math.min(h,y+Math.round(x*1.1));yy++){if(match(k,yy))n++;else if(n>0)break;}
+     best=Math.max(best,n);
+    }
+    if(best>=x*.28&&(!out.length||y-out.at(-1).y>x*.18))out.push({y,end:y+Math.round(x*.12)+best});
+   }start=-1;
+  }
+ }return out;
+}
 function distance(a,b){
  return a.reduce((sum,v,i)=>sum+Math.abs(v-b[i]),0)/a.length;
 }
@@ -36,7 +56,7 @@ function nearName(a,b){
  for(let i=1;i<=a.length;i++){const cur=[i];for(let j=1;j<=b.length;j++)cur[j]=Math.min(cur[j-1]+1,prev[j]+1,prev[j-1]+(a[i-1]===b[j-1]?0:1));prev=cur;}
  return prev[b.length]<=2&&prev[b.length]/Math.max(a.length,b.length)<=.18;
 }
-function structuredLines(data,avatars,registry,x){
+function structuredLines(data,avatars,registry,x,replies=[]){
  const lines=(data.blocks||[]).flatMap(b=>(b.paragraphs||[]).flatMap(p=>p.lines||[])).sort((a,b)=>a.bbox.y0-b.bbox.y0);
  const rows=[];let headers=0;const used=new Set();
  if(!lines.length)return {rows:[{text:String(data.text||'').trim()}],headers};
@@ -60,6 +80,8 @@ function structuredLines(data,avatars,registry,x){
   if(name){const vote=group.votes.get(name)||{count:0,sum:0};vote.count++;vote.sum+=confidence;group.votes.set(name,vote);}
   Object.assign(row,{kind:'header',near:!!near,group,name,suffix:m[2],distance:best?.d??null,confidence,anchor:{avatarY:candidates[0].y,headerY:l.bbox.y0,avatarEnd:candidates[0].end}});
  }
+ // Visual reply evidence takes precedence over text heuristics.
+ for(const a of replies){const head=rows.find(r=>r.kind==='header'&&r.y>=a.end-x*.15&&r.y<=a.end+x*.65);if(!head)continue;for(const r of rows){if(r.kind==='body'&&r.y>=a.y-x*.22&&r.y<head.y)r.kind='reply-visual';}}
  // Conservative structural candidates: keep all original text.
  for(let i=0;i<rows.length;i++){
   const r=rows[i];if(r.kind!=='body')continue;
@@ -112,14 +134,18 @@ function safeCut(a,b,shift,start){
 }
 function show(c,start,end,label){
  const height=end-start;if(height<=0)return;
- const section=document.createElement('section'),p=document.createElement('p');p.textContent=label;section.append(p);
+ const section=document.createElement('section'),p=document.createElement('p');
+ const x=Math.round(c.width*.115),ctx=c.getContext('2d');
+ const avatars=avatarRows(ctx,c.width,c.height,x).filter(a=>a.y>=start&&a.y<end).map(a=>({...a,y:a.y-start,end:a.end-start}));
+ const replies=replyAnchors(ctx,x,c.height).filter(a=>a.y>=start&&a.y<end).map(a=>({y:a.y-start,end:a.end-start}));
+ stripEvidence.set(section,{avatars,replies});p.textContent=label;section.append(p);
  // Encode each retained strip independently; release the full-size canvas.
  const strip=document.createElement('canvas');strip.width=c.width;strip.height=height;strip.getContext('2d').drawImage(c,0,start,c.width,height,0,0,c.width,height);
  const img=document.createElement('img');img.style.cssText='display:block;width:100%;height:auto';img.alt=label;img.src=strip.toDataURL('image/png');section.append(img);$('preview').append(section);strip.width=1;strip.height=1;
 }
 $('run').onclick=async()=>{
  const files=Array.from($('files').files);if(files.length<2||files.length>20){$('status').textContent='เลือก 2–20 ภาพ';return;}
- $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F2.5 Structure preview'];
+ $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F2.6 Visual evidence preview'];
  try{
   for(let i=0;i<files.length;i++){
    const next=await decode(files[i]);report.push('ภาพ '+(i+1)+': '+next.canvas.width+'×'+next.canvas.height+' crop='+next.cropped);
@@ -153,7 +179,9 @@ $('ocr').onclick=async()=>{
    const c=document.createElement('canvas');c.width=img.naturalWidth;c.height=img.naturalHeight;
    const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(img,0,0);
    const x=Math.round(c.width*.115), h=c.height;
-   const avatars=avatarRows(ctx,c.width,h,x);
+   const local=avatarRows(ctx,c.width,h,x), evidence=stripEvidence.get(strips[i]);
+   const avatars=local.map(a=>{const matches=(evidence?.avatars||[]).filter(b=>Math.abs(a.y-b.y)<x*.18);return matches.length===1?matches[0]:a;});
+   const replies=evidence?.replies||replyAnchors(ctx,x,h);
    const visual=ctx.getImageData(0,0,x,h).data;
    const bands=[];let start=-1;
    for(let y=0;y<=h;y++){let count=0;if(y<h)for(let j=0;j<x;j++){const k=(y*x+j)*4;if(Math.max(visual[k],visual[k+1],visual[k+2])>85)count++;}
@@ -163,8 +191,8 @@ $('ocr').onclick=async()=>{
    const textCanvas=document.createElement('canvas');textCanvas.width=c.width-x;textCanvas.height=h;
    textCanvas.getContext('2d').drawImage(c,x,0,c.width-x,h,0,0,c.width-x,h);
    let result;try{result=await worker.recognize(textCanvas,{}, {blocks:true,text:true});}finally{c.width=c.height=textCanvas.width=textCanvas.height=1;}
-   const structured=structuredLines(result.data,avatars,registry,x);
-   audit.push({strip:i+1,textX:x,height:h,visualBands:bands,avatarCandidates:avatars.length,headers:structured.headers,reused:0,registrySize:registry.length,chars:structured.rows.map(r=>r.text).join('\n').length});
+   const structured=structuredLines(result.data,avatars,registry,x,replies);
+   audit.push({strip:i+1,textX:x,height:h,visualBands:bands,replyAnchors:replies,avatarCandidates:avatars.length,headers:structured.headers,reused:0,registrySize:registry.length,chars:structured.rows.map(r=>r.text).join('\n').length});
    $('status').textContent=$('status').textContent.split('\nOCR audit:')[0]+'\nOCR audit: '+JSON.stringify(audit);
    const raw=structured.rows.map(r=>r.text).join('\n');
    if(i&&strips[i-1].textContent.includes('รอยต่อไม่ปลอดภัย'))parts.push('[รอยต่อไม่ยืนยัน — อาจมีข้อความซ้ำ]');
