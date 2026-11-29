@@ -4,7 +4,7 @@ import {stitchPlan} from './stitch-plan.mjs?v=f1';
 const $=id=>document.getElementById(id);
 let running=false;
 
-// Avatar evidence is session-local. Exact quantized fingerprints only; ambiguous names never override.
+// Avatar evidence is session-local. Similarity clusters are session-local; conflicting repeated names never override.
 function avatarRows(ctx,w,h,x){
  const d=ctx.getImageData(0,0,x,h).data, rows=[];
  let start=-1,last=-1;
@@ -14,32 +14,51 @@ function avatarRows(ctx,w,h,x){
   if(start>=0&&(y-last>5||y===h-1)){
    const height=last-start+1;
    if(height>=x*.43&&height<=x*1.15&&start>3&&last<h-4){
-    let key='';for(let a=0;a<6;a++)for(let b=0;b<6;b++){
+    let key=[];for(let a=0;a<6;a++)for(let b=0;b<6;b++){
      const yy=Math.min(last,Math.round(start+(a+.5)*height/6)),xx=Math.floor((b+.5)*x*.82/6),k=(yy*x+xx)*4;
-     key+= [d[k],d[k+1],d[k+2]].map(v=>Math.floor(v/32)).join('');
+     key.push(...[d[k],d[k+1],d[k+2]].map(v=>v/255));
     }rows.push({y:start,end:last,key});
    }start=-1;
   }
  }return rows;
 }
+function distance(a,b){
+ return a.reduce((sum,v,i)=>sum+Math.abs(v-b[i]),0)/a.length;
+}
 function structuredLines(data,avatars,registry,x){
  const lines=(data.blocks||[]).flatMap(b=>(b.paragraphs||[]).flatMap(p=>p.lines||[])).sort((a,b)=>a.bbox.y0-b.bbox.y0);
- if(!lines.length)return {text:String(data.text||'').trim(),headers:0,reused:0};
- let headers=0,reused=0;
- const out=lines.map(l=>{
-  const t=String(l.text||'').trim();
+ const rows=[];let headers=0;
+ if(!lines.length)return {rows:[{text:String(data.text||'').trim()}],headers};
+ for(const l of lines){
+  const t=String(l.text||'').trim(), row={text:t};rows.push(row);
   const m=t.match(/^(.*?)\s+(\d{1,2}\/\d{1,2}\/\d{2,4},?\s*\d{1,2}:\d{2}.*)$/);
-  if(!m)return t;
+  if(!m)continue;
   const candidates=avatars.filter(a=>Math.abs(a.y-l.bbox.y0)<x*.30);
-  if(candidates.length!==1)return t;
-  headers++;const key=candidates[0].key,name=m[1].trim(),old=registry.get(key);
+  if(candidates.length!==1)continue;
+  headers++;
+  const key=candidates[0].key,name=m[1].trim();
+  const ranked=registry.map((g,i)=>({i,d:Math.max(...g.samples.map(k=>distance(k,key)))})).sort((a,b)=>a.d-b.d);
+  const best=ranked[0],second=ranked[1];
+  let group;
+  if(best&&best.d<=.12&&(!second||second.d-best.d>=.035))group=registry[best.i];
+  else {group={samples:[],votes:new Map(),id:registry.length+1};registry.push(group);}
+  group.samples.push(key);
   const confidence=Number(l.confidence)||0;
-  if(old&&old.name!==name&&confidence>=85){old.conflict=true;return t;}
-  if(old&&!old.conflict&&old.count>=2&&confidence<85){reused++;return old.name+' '+m[2];}
-  if(confidence>=85&&name){if(!old)registry.set(key,{name,count:1,conflict:false});else if(old.name===name)old.count++;}
-  return t;
- });
- return {text:out.join('\n'),headers,reused};
+  if(name){const vote=group.votes.get(name)||{count:0,sum:0};vote.count++;vote.sum+=confidence;group.votes.set(name,vote);}
+  Object.assign(row,{group,name,suffix:m[2],distance:best?.d??null,confidence});
+ }
+ return {rows,headers};
+}
+function resolveRows(rows){
+ let reused=0;
+ const text=rows.map(row=>{
+  if(!row.group)return row.text;
+  const votes=[...row.group.votes.entries()].sort((a,b)=>b[1].count-a[1].count||b[1].sum-a[1].sum);
+  const top=votes[0],next=votes[1];
+  if(!top||top[1].count<2||top[1].sum/top[1].count<65||(next&&next[1].count>=2)||top[0]===row.name)return row.text;
+  reused++;return top[0]+' '+row.suffix;
+ }).join('\n');
+ return {text,reused};
 }
 
 async function decode(file){
@@ -80,7 +99,7 @@ function show(c,start,end,label){
 }
 $('run').onclick=async()=>{
  const files=Array.from($('files').files);if(files.length<2||files.length>20){$('status').textContent='เลือก 2–20 ภาพ';return;}
- $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F2.2 Visual-guided preview'];
+ $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F2.3 Speaker clustering preview'];
  try{
   for(let i=0;i<files.length;i++){
    const next=await decode(files[i]);report.push('ภาพ '+(i+1)+': '+next.canvas.width+'×'+next.canvas.height+' crop='+next.cropped);
@@ -103,7 +122,7 @@ $('ocr').onclick=async()=>{
  if(running)return;
  const strips=[...$('preview').querySelectorAll('section')];if(!strips.length)return;
  running=true;$('ocr').disabled=true;$('run').disabled=true;$('files').disabled=true;$('output').value='';
- let worker;const parts=[];const audit=[];const registry=new Map();$('copy-output').disabled=true;
+ let worker;const parts=[];const audit=[];const registry=[];const batches=[];$('copy-output').disabled=true;
  try{
   $('ocr-status').textContent='กำลังโหลด OCR ภาษาไทยและอังกฤษ…';
   if(!window.Tesseract)await new Promise((resolve,reject)=>{const script=document.createElement('script');script.src='https://cdn.jsdelivr.net/npm/tesseract.js@6.0.1/dist/tesseract.min.js';script.onload=resolve;script.onerror=reject;document.head.append(script);});
@@ -125,13 +144,20 @@ $('ocr').onclick=async()=>{
    textCanvas.getContext('2d').drawImage(c,x,0,c.width-x,h,0,0,c.width-x,h);
    let result;try{result=await worker.recognize(textCanvas,{}, {blocks:true,text:true});}finally{c.width=c.height=textCanvas.width=textCanvas.height=1;}
    const structured=structuredLines(result.data,avatars,registry,x);
-   audit.push({strip:i+1,textX:x,height:h,visualBands:bands,avatarCandidates:avatars.length,headers:structured.headers,reused:structured.reused,registrySize:registry.size,chars:structured.text.length});
+   audit.push({strip:i+1,textX:x,height:h,visualBands:bands,avatarCandidates:avatars.length,headers:structured.headers,reused:0,registrySize:registry.length,chars:structured.rows.map(r=>r.text).join('\n').length});
    $('status').textContent=$('status').textContent.split('\nOCR audit:')[0]+'\nOCR audit: '+JSON.stringify(audit);
-   const raw=structured.text;
+   const raw=structured.rows.map(r=>r.text).join('\n');
    if(i&&strips[i-1].textContent.includes('รอยต่อไม่ปลอดภัย'))parts.push('[รอยต่อไม่ยืนยัน — อาจมีข้อความซ้ำ]');
-   parts.push(raw||'[อ่านข้อความในส่วนนี้ไม่ได้]');
+   batches.push({rows:structured.rows,index:parts.length});parts.push(raw||'[อ่านข้อความในส่วนนี้ไม่ได้]');
    $('output').value=parts.join('\n');
   }
+  for(let i=0;i<batches.length;i++){
+   const b=batches[i],resolved=resolveRows(b.rows);
+   parts[b.index]=resolved.text||parts[b.index];audit[i].reused=resolved.reused;
+   audit[i].groups=b.rows.filter(r=>r.group).map(r=>({id:r.group.id,distance:r.distance,confidence:r.confidence}));
+  }
+  $('output').value=parts.join('\n');
+  $('status').textContent=$('status').textContent.split('\nOCR audit:')[0]+'\nOCR audit: '+JSON.stringify(audit)+'\nCluster sizes: '+JSON.stringify(registry.map(g=>({id:g.id,samples:g.samples.length,votes:[...g.votes.values()].map(v=>v.count)})));
   $('ocr-status').textContent='อ่านครบ '+strips.length+' ส่วน · Visual-guided OCR · ตรวจชื่อซ้ำแบบระมัดระวัง';
  }catch(e){$('ocr-status').textContent='OCR ไม่สำเร็จ: '+String(e)+' · เก็บผลที่อ่านได้แล้ว';}
  finally{try{if(worker)await worker.terminate();}finally{running=false;$('copy-output').disabled=false;$('ocr').disabled=false;$('run').disabled=false;$('files').disabled=false;}}
