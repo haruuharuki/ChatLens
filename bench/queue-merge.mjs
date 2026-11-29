@@ -1,9 +1,9 @@
 // E.2: local-only, bounded evidence. No canvas, screenshot, filename or raw pixels
 // survive the per-image read. Hashes are ephemeral and never enter safe reports.
-import {formatTextTranscript} from './text-transcript.mjs?v=e41';
+import {formatTextTranscript} from './text-transcript.mjs?v=e43';
 import {thaiMarkDominates} from './region-output.mjs?v=e31';
-import {corroboratedName} from './name-evidence.mjs?v=e41';
-import {mergeObservedTimestamp} from './e41-time.mjs?v=e41';
+import {corroboratedName} from './name-evidence.mjs?v=e43';
+import {mergeObservedTimestamp,resolveQueueClocks} from './e41-time.mjs?v=e43';
 const compact=s=>String(s??'').normalize('NFC').replace(/\u0e4d\u0e32/g,'\u0e33').replace(/\s+/gu,'');
 const plain=s=>compact(s).replace(/[\u0e31\u0e34-\u0e3a\u0e47-\u0e4e]/gu,'');
 const valid=b=>b&&[b.x0,b.x1,b.y0,b.y1].every(Number.isFinite)&&b.x1>b.x0&&b.y1>b.y0;
@@ -74,7 +74,7 @@ export function captureQueueEvidence(result,rows,p,w,h,column){
   if(e.dateMarker)return {dateMarker:e.dateMarker};
   const head=e.headerBox&&rows.find(r=>r.bbox?.y0===e.headerBox.y0&&r.bbox?.x0===e.headerBox.x0&&['header','mixed'].includes(r.kind));
   const lines=(e.sourceLines??[]).map(l=>({text:l.text,box:textBox(l.box),paragraph:!!l.paragraph,forwarded:!!l.forwarded,
-   omitEdge:!!l.omitEdge,edge:!!l.edge||!!l.box&&(l.box.y0<=2||l.box.y1>=h-4),
+   observations:l.observations??[],omitEdge:!!l.omitEdge,edge:!!l.edge||!!l.box&&(l.box.y0<=2||l.box.y1>=h-4),
    side:!!l.box&&l.box.x0>w*.82&&l.box.y0>h*.7&&l.box.x1-l.box.x0<w*.12}));
   return {speaker:e.speaker,time:e.time,date:e.date,reply:e.reply,body:e.body,uncertain:!!e.uncertain||!!head?.nameResolution?.uncertain||!!e.headerBox&&!head?.nameResolution,clockUncertain:!!head?.timestampResolution?.uncertain||!!e.headerBox&&!head?.timestampResolution,timestampObservations:head?.timestampObservations??[],
    headerBox:textBox(e.headerBox),clippedName:!!head?.clippedName,nameObservations:head&&!head.clippedName?(head.nameObservations??[]):[],nameKey:head&&!head.clippedName?nameKey(p,w,h,head.nameROI):null,lines,
@@ -88,12 +88,16 @@ function similarity(a,b){const x=Array.from(plain(a)),y=Array.from(plain(b));if(
  return 1-dp[y.length]/Math.max(x.length,y.length);
 }
 function aligned(a,b,shift){if(!a||!b)return false;const h=Math.min(a.y1-a.y0,b.y1-b.y0),dy=Math.min(a.y1,b.y1+shift)-Math.max(a.y0,b.y0+shift);return dy>=h*.60&&Math.abs(a.y0-b.y0-shift)<=Math.max(8,h*.65);}
+// A cropped ROI can include much less of the same row. Require substantial
+// local overlap, not just equal text or a common minute.
+const edgeAligned=(a,b,shift)=>{if(!a||!b)return false;const h=Math.min(a.y1-a.y0,b.y1-b.y0),dy=Math.min(a.y1,b.y1+shift)-Math.max(a.y0,b.y0+shift);return dy>=h*.55;};
 const commonSupport=(a,b,o)=>a&&b?o.rows.filter(y=>y>=Math.max(a.y0,b.y0+o.shift)&&y<Math.min(a.y1,b.y1+o.shift)).length:0;
 const xAligned=(a,b)=>a&&b&&Math.min(a.x1,b.x1)-Math.max(a.x0,b.x0)>=.55*Math.min(a.x1-a.x0,b.x1-b.x0)&&Math.abs(a.x0-b.x0)<=Math.max(30,Math.min(a.y1-a.y0,b.y1-b.y0)*1.2);
 const shifted=(b,dy)=>b?{...b,y0:b.y0+dy,y1:b.y1+dy}:null;
 const orphan=e=>!e.headerBox&&!e.speaker&&!e.time&&!e.reply;
 const bounds=e=>{const b=[e.headerBox,...(e.lines??[]).map(l=>l.box)].filter(Boolean);return b.length?{y0:Math.min(...b.map(q=>q.y0)),y1:Math.max(...b.map(q=>q.y1))}:null;};
-function lineGeometry(x,y,o){return !x.side&&!y.side&&aligned(x.box,y.box,o.shift)&&xAligned(x.box,y.box);}
+function lineGeometry(x,y,o){return !x.side&&!y.side&&(aligned(x.box,y.box,o.shift)||((x.edge||x.omitEdge||y.edge||y.omitEdge)&&edgeAligned(x.box,y.box,o.shift)))&&xAligned(x.box,y.box);}
+function observedSimilarity(x,y){return Math.max(0,...[x.text,...(x.observations??[])].filter(Boolean).flatMap(a=>[y.text,...(y.observations??[])].filter(Boolean).map(b=>similarity(a,b))));}
 function lineAligned(x,y,o){return lineGeometry(x,y,o)&&commonSupport(x.box,y.box,o)>=4;}
 function lineMatch(x,y,o,physicalHeader=false){
  if(!lineGeometry(x,y,o))return false;
@@ -101,11 +105,11 @@ function lineMatch(x,y,o,physicalHeader=false){
  // A clipped line can have different characters; require stronger shared
  // scanline evidence and an unobscured counterpart, not spelling similarity.
  const clipped=Boolean(x.edge||x.omitEdge)!==Boolean(y.edge||y.omitEdge);
- return n>=4&&similarity(x.text,y.text)>=.76||physicalHeader&&(n>=8||clipped&&n>=4||n>=2&&similarity(x.text,y.text)===1)||clipped&&n>=Math.max(8,h*.30);
+ return n>=4&&observedSimilarity(x,y)>=.76||physicalHeader&&(n>=8||clipped&&n>=4||n>=2&&observedSimilarity(x,y)===1)||clipped&&n>=Math.max(8,h*.30);
 }
 function nameConflict(a,b){return !!(a.speaker&&b.speaker&&a.speaker!==b.speaker&&!a.uncertain&&!b.uncertain&&!(a.nameKey&&a.nameKey===b.nameKey));}
 function pairEvidence(a,b,o){
- const headerGeometry=aligned(a.headerBox,b.headerBox,o.shift)&&xAligned(a.headerBox,b.headerBox);
+ const headerGeometry=(aligned(a.headerBox,b.headerBox,o.shift)||((a.atBottom||b.atTop)&&edgeAligned(a.headerBox,b.headerBox,o.shift)))&&xAligned(a.headerBox,b.headerBox);
  const headerSupport=headerGeometry?commonSupport(a.headerBox,b.headerBox,o):0;
  const header=headerSupport>=10;
  const exactName=!!a.nameKey&&a.nameKey===b.nameKey;
@@ -113,13 +117,19 @@ function pairEvidence(a,b,o){
  const pairs=a.lines.flatMap(x=>b.lines.filter(y=>lineMatch(x,y,o,header)).map(y=>[x,y]));
  // A physical header is the primary anchor. Conflicting OCR clocks can be
  // resolved only after this anchor; distinct headers never join by text alone.
- if(header&&(pairs.length||exactName&&headerSupport>=18))return {strength:100+pairs.length,header:true};
+ // The same physically supported header is itself useful even when the
+ // body was not recognized in the faded view. Require corroborating identity
+ // and clock for header-only matching; never join distinct confident names.
+ const observedNames=e=>[e.speaker,...(e.nameObservations??[]).map(o=>o.name)].filter(Boolean);
+ const sameObservedName=exactName||!!a.speaker&&a.speaker===b.speaker||((a.uncertain||b.uncertain)&&observedNames(a).some(n=>observedNames(b).includes(n)));
+ const sameObservedClock=!!a.date&&a.date===b.date&&!!a.time&&a.time===b.time;
+ if(header&&(pairs.length||sameObservedName&&sameObservedClock&&headerSupport>=18))return {strength:100+pairs.length,header:true};
  // A faded header can contribute no exact scanline matches while its body
  // still does. Require aligned header geometry plus independently observed
  // matching identity/clock and supported body pixels; no text-only bridge.
- const sameIdentity=exactName||!!a.speaker&&a.speaker===b.speaker;
+ const sameIdentity=sameObservedName;
  const sameClock=!!a.time&&a.time===b.time&&!!a.date&&a.date===b.date;
- const weakPairs=headerGeometry&&sameIdentity&&sameClock?a.lines.filter(x=>b.lines.some(y=>lineGeometry(x,y,o)&&commonSupport(x.box,y.box,o)>=2&&similarity(x.text,y.text)===1)):[];
+ const weakPairs=headerGeometry&&sameIdentity&&sameClock?a.lines.filter(x=>b.lines.some(y=>lineGeometry(x,y,o)&&commonSupport(x.box,y.box,o)>=2&&observedSimilarity(x,y)===1)):[];
  if(weakPairs.length)return {strength:80+weakPairs.length,header:true};
  if(a.headerBox&&b.headerBox)return null;
  if(a.time&&b.time&&a.time!==b.time||a.date&&b.date&&a.date!==b.date)return null;
@@ -164,22 +174,35 @@ function planSeam(old,next,o){
  const counts={headerAligned,conflictingNames,bodyAligned,candidates:candidates.length};
  if(!anchors.length)return {reason:candidates.length?'ambiguous-message-anchors':conflictingNames?'conflicting-observed-names':headerAligned||bodyAligned?'insufficient-local-message-evidence':'no-aligned-message-anchor',anchors:[],counts};
  if(anchors.some((a,i)=>i&&a.j<=anchors[i-1].j))return {reason:'crossed-message-anchors',anchors:[],counts};
- // An unlabelled fragment may belong to an aligned message, but only if every
- // retained line has a unique corresponding physical line (or explicit edge).
- const redundant=(e,targets,side)=>orphan(e)&&e.lines.length>0&&e.lines.every(l=>{
-  if((l.omitEdge||l.side)&&l.box&& (side==='old'?l.box.y0>=o.shift&&l.box.y1<=o.end:l.box.y0+o.shift>=o.shift&&l.box.y1+o.shift<=o.end))return true;
-  const hits=targets.flatMap(t=>t.lines).filter(q=>side==='old'?lineMatch(l,q,o):lineMatch(q,l,o));
-  return hits.length===1&&!hits[0].omitEdge&&!hits[0].edge;
- });
+ // Reconcile orphan lines against the whole proven overlap, not only the
+ // anchor messages. A complete line in the previous message can precede
+ // the shared timed anchor. A partial match must not veto good anchors.
  const first=anchors[0],last=anchors.at(-1),oldMatched=new Set(anchors.map(x=>x.i)),newMatched=new Set(anchors.map(x=>x.j));
- const dropOld=[],dropNew=[];
+ const dropOld=[],dropNew=[],trimOld=new Map(),trimNew=new Map();let unresolvedOld=0,unresolvedNew=0,matchedOrphanLines=0;
+ function reconcile(e,targets,side){
+  if(!orphan(e)||!e.lines.length)return null;
+  const remaining=[];let matched=0;
+  for(const l of e.lines){
+   const inside=l.box&&(side==='old'?l.box.y0>=o.shift&&l.box.y1<=o.end:l.box.y0+o.shift>=o.shift&&l.box.y1+o.shift<=o.end);
+   const hits=targets.filter(t=>!orphan(t)).flatMap(t=>t.lines).filter(q=>!q.omitEdge&&!q.edge&&(side==='old'?lineMatch(l,q,o):lineMatch(q,l,o)));
+   if(hits.length===1){matched++;continue;}
+   if(inside&&(l.omitEdge||l.side)){matched++;continue;}
+   remaining.push(l);
+  }
+  return {remaining,matched};
+ }
  for(let i=first.i;i<old.length;i++)if(!oldMatched.has(i)){
-  if(old[i].output||!redundant(old[i],anchors.map(a=>next[a.j]),'old'))return {reason:'unmatched-old-entry',anchors:[],counts};dropOld.push(i);
+  const e=old[i],r=!e.output&&reconcile(e,next,'old');
+  if(r?.matched){matchedOrphanLines+=r.matched;if(!r.remaining.length){dropOld.push(i);continue;}trimOld.set(i,r.remaining);}
+  unresolvedOld++;
  }
  for(let j=0;j<=last.j;j++)if(!newMatched.has(j)){
-  if(!redundant(next[j],anchors.map(a=>old[a.i]),'new'))return {reason:'unmatched-new-entry',anchors:[],counts};dropNew.push(j);
+  const r=reconcile(next[j],old,'new');
+  if(r?.matched){matchedOrphanLines+=r.matched;if(!r.remaining.length){dropNew.push(j);continue;}trimNew.set(j,r.remaining);}
+  unresolvedNew++;
  }
- return {reason:'aligned-physical-messages',anchors,dropOld,dropNew,counts};
+ const partial=unresolvedOld+unresolvedNew>0;
+ return {reason:partial?(unresolvedOld?'unmatched-old-entry':'unmatched-new-entry'):'aligned-physical-messages',anchors,dropOld,dropNew,trimOld,trimNew,partial,unresolvedOld,unresolvedNew,matchedOrphanLines,counts};
 }
 function unifyNames(results){
  const groups=new Map();for(const r of results)if(r.state==='done'&&r.records)for(const e of r.records.entries){if(!e.nameKey||!e.speaker)continue;if(!groups.has(e.nameKey))groups.set(e.nameKey,[]);groups.get(e.nameKey).push(e);}
@@ -201,13 +224,13 @@ function unifyNames(results){
   for(const e of g)if(e.uncertain&&e.speaker!==chosen){e.speaker=chosen;count++;}
  }return count;
 }
-function formatEntries(entries){const out=[];let date=null;for(const e of entries){if(e.dateMarker){if(date!==e.dateMarker){out.push(e);date=e.dateMarker;}continue;}if(e.date&&e.date!==date){date=e.date;out.push({dateMarker:date});}out.push({...e,sourceLines:e.lines});}return formatTextTranscript({entries:out});}
+function formatEntries(entries){const out=[];let date=null;for(const e of entries){if(e.seamNote){out.push(e);continue;}if(e.dateMarker){if(date!==e.dateMarker){out.push(e);date=e.dateMarker;}continue;}if(e.date&&e.date!==date){date=e.date;out.push({dateMarker:date});}out.push({...e,sourceLines:e.lines});}return formatTextTranscript({entries:out});}
 /** Never bridge a failed/partial image. Unproven boundaries remain explicit. */
 export function mergeQueueRecords(results){
  const local=results.map(r=>({...r,records:r.records?{...r.records,entries:r.records.entries.map(e=>({...e}))}:null}));
- const stats={overlaps:0,mergedMessages:0,recoveredLines:0,nameLinks:unifyNames(local),unresolved:0,seams:[]};
+ const stats={overlaps:0,pixelOverlaps:0,partialSeams:0,clockCorrections:0,clockConflicts:0,mergedMessages:0,recoveredLines:0,nameLinks:unifyNames(local),unresolved:0,seams:[]};
  const sections=[];let active=[],previous=null;
- const flush=()=>{if(active.length)sections.push(formatEntries(active));active=[];previous=null;};
+ const flush=()=>{if(active.length){const resolved=resolveQueueClocks(active);stats.clockCorrections+=resolved.corrected;stats.clockConflicts+=resolved.conflicts;sections.push(formatEntries(resolved.entries));}active=[];previous=null;};
  for(let i=0;i<local.length;i++){
   const r=local[i],records=r.records;
   if(r.state!=='done'||!records){if(i)stats.seams.push({from:i,to:i+1,reason:'image-not-complete'});flush();const labels={partial:'[ผลบางส่วน โปรดตรวจภาพ]',failed:'[อ่านภาพไม่สำเร็จ]',cancelled:'[หยุดก่อนอ่านครบ]',pending:'[ยังไม่ได้อ่าน]',reading:'[กำลังอ่าน]'};sections.push(`--- ภาพ ${i+1} ---\n`+(labels[r.state]??'')+(['done','partial'].includes(r.state)?'\n'+r.text:''));continue;}
@@ -215,10 +238,10 @@ export function mergeQueueRecords(results){
   if(!previous){if(i&&local[i-1].state!=='done')stats.seams.push({from:i,to:i+1,reason:'previous-image-not-complete'});active.push(...records.entries);previous={viewport:records.viewport,entries:next};continue;}
   const o=findViewportOverlap(previous.viewport,records.viewport);
   const plan=o?planSeam(previous.entries,next,o):{reason:!previous.viewport||!records.viewport?'missing-viewport-evidence':previous.viewport.w!==records.viewport.w?'viewport-width-mismatch':'no-decisive-pixel-offset',anchors:[]};
-  const k=plan.anchors.length;
-  stats.seams.push({from:i,to:i+1,reason:plan.reason,pixelOffset:o?.shift??null,pixelSupport:o?.support??0,relativeSupport:o?.relativeSupport??0,anchors:k,...plan.counts,omittedFragments:(plan.dropOld?.length??0)+(plan.dropNew?.length??0)});
+  const k=plan.anchors.length;if(o)stats.pixelOverlaps++;
+  stats.seams.push({from:i,to:i+1,reason:plan.reason,pixelOffset:o?.shift??null,pixelSupport:o?.support??0,relativeSupport:o?.relativeSupport??0,anchors:k,...plan.counts,matchedOrphanLines:plan.matchedOrphanLines??0,unresolvedOld:plan.unresolvedOld??0,unresolvedNew:plan.unresolvedNew??0,omittedFragments:(plan.dropOld?.length??0)+(plan.dropNew?.length??0)});
   if(!k){stats.unresolved++;flush();sections.push(`[รอยต่อภาพ ${i} → ${i+1}: ยังยืนยันข้อความซ้อนไม่ได้]`);active.push(...records.entries);previous={viewport:records.viewport,entries:next};continue;}
-  stats.overlaps++;stats.mergedMessages+=k;
+  if(plan.partial){stats.partialSeams++;stats.unresolved++;}else stats.overlaps++;stats.mergedMessages+=k;
   const linked=new Map();
   for(const {i:ai,j:bi,header} of plan.anchors){
    const a=previous.entries[ai],b=next[bi],idx=active.lastIndexOf(a.output??a),m=joinMessage(a.output??a,b,o,header);stats.recoveredLines+=m.recovered;
@@ -230,8 +253,18 @@ export function mergeQueueRecords(results){
    linked.set(bi,{...b,output:m.entry});
   }
   for(const ai of plan.dropOld){const a=previous.entries[ai],idx=active.lastIndexOf(a.output??a);if(idx>=0)active.splice(idx,1);}
-  const kept=next.map((b,j)=>linked.get(j)??b).filter((b,j)=>!plan.dropNew.includes(j));
-  for(let j=0;j<next.length;j++)if(!linked.has(j)&&!plan.dropNew.includes(j))active.push(next[j]);
+  const withLines=(e,lines)=>({...e,lines,sourceLines:lines,body:lines.map(l=>l.text).join('\n')});
+  for(const [ai,lines] of plan.trimOld){const a=previous.entries[ai],idx=active.lastIndexOf(a.output??a);if(idx>=0)active[idx]=withLines(a,lines);}
+  const mapped=next.map((b,j)=>linked.get(j)??(plan.trimNew.has(j)?withLines(b,plan.trimNew.get(j)):b));
+  const kept=mapped.filter((b,j)=>!plan.dropNew.includes(j));
+  // Insert residual new entries in order before the next matched anchor.
+  // Never silently discard a timed or unsupported row; mark partial seams.
+  for(let j=0;j<next.length;j++)if(!linked.has(j)&&!plan.dropNew.includes(j)){
+   const e=mapped[j];
+   const after=plan.anchors.find(a=>a.j>j),idx=after?active.lastIndexOf(linked.get(after.j)?.output):-1;
+   if(idx>=0)active.splice(idx,0,e);else active.push(e);
+  }
+  if(plan.partial){const first=linked.get(plan.anchors[0].j)?.output,idx=active.lastIndexOf(first);active.splice(Math.max(0,idx),0,{seamNote:`[รอยต่อภาพ ${i} → ${i+1}: รวมเฉพาะส่วนที่ยืนยันได้ — โปรดตรวจข้อความที่เหลือ]`});}
   previous={viewport:records.viewport,entries:kept};
  }
  flush();return {text:sections.join('\n\n').trim(),...stats};

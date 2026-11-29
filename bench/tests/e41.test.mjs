@@ -33,3 +33,27 @@ test('highlighted mention is body, visible connector is reply, muted continuatio
 test('white bot header is a geometry candidate only, with separately bounded clock and badge',()=>{const p=blank();rect(p,16,102,32,40,[225,160,90]);for(let i=0;i<5;i++)rect(p,65+i*12,110,8,20);rect(p,131,108,40,24,[65,72,220]);for(let i=0;i<3;i++)rect(p,135+i*10,112,5,15);for(let i=0;i<12;i++)rect(p,183+i*9,114,5,13,[150,150,155]);const g=headerStrips([],p,W,H,C);assert.equal(g.length,1);assert.ok(g[0].nameROI.x1<180);assert.ok(g[0].clockROI.x0>175);assert.equal(g[0].nameROI.badge,true);});
 test('forwarded label remains an observed body; no inferred source author',()=>{const p=blank();rect(p,66,75,4,95,[77,77,80]);const rows=refineE41Rows([head('Alpha',40),row('body','Forwarded',78,{bbox:box(78,95,220,24)}),row('body','quoted content',115,{bbox:box(115,95,290,24)})],p,W,H,C);assert.equal(rows[1].forwardedLabel,true);assert.equal(rows[2].forwarded,true);assert.match(fmt(rows),/\[Alpha\] - 10:03 PM\nForwarded\nquoted content/);});
 test('isolated name reading removes a pixel-crop artifact without stripping a true numeric name',()=>{const p=blank();const a=head('garbage 02 | Sample',40,'10:03 PM',{layoutHeader:true,nameROI:box(40,65,180),nameEvidence:{isolated:true,native:'02 | Sample',scaled:'02 | Sample',full:'garbage 02 | Sample '+stamp(),nearby:'garbage 02 | Sample '+stamp()}});assert.equal(resolveNameEvidence([a],p,W,H)[0].nameResolution.speaker,'02 | Sample');});
+
+test('E43 short sign survives a blank first pass using observed focused readings',()=>{
+ const s=fmt([head('Alpha',20),row('body','',60,{shortVerified:true,recoveredBody:true,baseline:'?',candidate:''})]);assert.match(s,/\n\?$/);
+ const t=fmt([head('Alpha',20),row('body','junk',60,{shortVerified:true,baseline:'?',candidate:'?'})]);assert.match(t,/\n\?$/);
+});
+test('E43 layout header OCR tail is not a second spoken line without body geometry',()=>{
+ const s=fmt([row('header','Alpha '+stamp()+' OCRartifact',20,{layoutHeader:true,headerTailBox:box(20)}),row('body','actual words',60)]);
+ assert.doesNotMatch(s,/OCRartifact/);assert.match(s,/actual words/);
+});
+test('E43 mention chip restores a row earlier classified graphic and remains body',()=>{
+ const p=blank();rect(p,65,91,95,25,[55,60,110]);for(let i=0;i<5;i++)rect(p,70+i*16,96,6,14,[170,185,250]);
+ const mention=row('graphic','@Alpha words',90,{bbox:box(90,65,310,30)}),r=refineE41Rows([head('Alpha',40),mention,head('Beta',160)],p,W,H,C);
+ assert.equal(r[1].kind,'body');assert.equal(r[1].mention,true);assert.match(fmt(r),/@Alpha words/);assert.doesNotMatch(fmt(r),/ตอบกลับ/);
+});
+test('E43 observed clock alternate can be selected, no fabricated PM when absent',()=>{
+ const a=head('Alpha',40,'10:02 PM'),b=head('Beta',100,'10:03 AM',{candidate:'Beta '+stamp('10:03 PM')}),c=head('Gamma',160,'10:04 PM');
+ const r=resolveTimeline([a,b,c]);assert.equal(r[1].timestampResolution.time,'10:03 PM');
+ assert.equal(resolveTimeline([a,head('Beta',100,'10:03 AM'),c])[1].timestampResolution.time,'10:03 AM');
+});
+test('E43 physical short-row crop ignores broad avatar-side OCR box',()=>{
+ const p=blank();rect(p,15,100,22,22,[200,100,70]);rect(p,65,103,5,15);rect(p,75,103,5,15);
+ const rows=refineE41Rows([head('Alpha',70),row('body','text',100,{bbox:box(100,0,300,24)})],p,W,H,C);
+ assert.equal(rows[1].shortVerified,true);assert.ok(rows[1].textLeft>=60);assert.ok(rows[1].textRight<100);
+});

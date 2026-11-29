@@ -94,3 +94,35 @@ test('E42 distinct confident named messages in an overlap are not silently disca
  const b=entry('Alpha','1:49 PM',[line('shared',60)],{headerBox:box(30),atTop:true});
  const r=mergeQueueRecords([done(0,[a,missing]),done(shift,[b])]);assert.equal(r.unresolved,1);assert.match(r.text,/keep me/);
 });
+
+test('E43 confirmed anchor is merged even when an unsupported orphan remains; no duplicate shared text',()=>{
+ const a=entry('Alpha','1:49 PM',[line('earlier statement',287),line('retained ending',315)],{headerBox:box(250),atBottom:true});
+ const b=entry('Beta','1:50 PM',[line('shared message',372)],{headerBox:box(343),atBottom:true});
+ const orphan=entry(null,null,[line('different visible text',1),line('retained ending',35)],{date:null,uncertain:true,atTop:true});
+ const c=entry('Beta','1:50 PM',[line('shared message',92)],{headerBox:box(63),atTop:true});
+ const m=mergeQueueRecords([done(0,[a,b]),done(shift,[orphan,c])]);
+ assert.equal(m.pixelOverlaps,1);assert.ok(m.mergedMessages>=1);assert.equal(m.text.match(/shared message/g).length,1);
+ assert.equal(m.text.match(/retained ending/g).length,1);assert.match(m.text,/different visible text/);
+});
+test('E43 partial seam still merges a good anchor while preserving unmatched timed entry',()=>{
+ const a=entry('Alpha','1:49 PM',[line('shared',340)],{headerBox:box(310),atBottom:true});
+ const b=entry('Unique','1:50 PM',[line('keep me',370)],{headerBox:box(350)});
+ const c=entry('Alpha','1:49 PM',[line('shared',60)],{headerBox:box(30),atTop:true});
+ const m=mergeQueueRecords([done(0,[a,b]),done(shift,[c])]);
+ assert.equal(m.pixelOverlaps,1);assert.equal(m.partialSeams,1);assert.equal(m.mergedMessages,1);assert.equal(m.text.match(/\nshared\b/g).length,1);assert.match(m.text,/keep me/);assert.match(m.text,/รวมเฉพาะส่วนที่ยืนยันได้/);
+});
+test('E43 raw observed alternate body corroborates a same-position OCR mismatch',()=>{
+ const a=entry('Alpha','1:49 PM',[line('bad recognition',310,{observations:['intact text']})],{atBottom:true});
+ const b=entry('Alpha','1:49 PM',[line('intact text',30)],{atTop:true});
+ const m=mergeQueueRecords([done(0,[a]),done(shift,[b])]);assert.equal(m.overlaps,1);assert.match(m.text,/intact text$/);assert.doesNotMatch(m.text,/bad recognition/);
+ const n=mergeQueueRecords([done(0,[a]),done(550,[b])]);assert.equal(n.overlaps,0);
+});
+test('E43 physical header plus same observed clock and independent name reading anchors missing body',()=>{
+ const a=entry('junk Alpha','1:49 PM',[],{headerBox:box(310),uncertain:true,atBottom:true,nameObservations:[{name:'Alpha',source:'native'}]});
+ const b=entry('Alpha','1:49 PM',[line('complete body',60)],{headerBox:box(30),atTop:true});
+ const m=mergeQueueRecords([done(0,[a]),done(shift,[b])]);assert.equal(m.overlaps,1);assert.match(m.text,/\[Alpha\] - 1:49 PM\ncomplete body/);
+});
+test('E43 matching short text without physical overlap does not merge',()=>{
+ const a=entry('Alpha','1:49 PM',[line('OK',310)]),b=entry('Alpha','1:49 PM',[line('OK',30)]);
+ const m=mergeQueueRecords([done(0,[a]),done(550,[b])]);assert.equal(m.pixelOverlaps,0);assert.equal(m.text.match(/\nOK/g).length,2);
+});
