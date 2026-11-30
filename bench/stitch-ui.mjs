@@ -58,9 +58,8 @@ function avatarRows(ctx,w,h,x,u=x){
   if(start>=0&&(y-last>5||y===h-1)){
    const height=last-start+1;
    if(height>=u*.55&&height<=u*1.35&&last<h-4){
-    let key=[];for(let a=0;a<6;a++)for(let b=0;b<6;b++){
-     const yy=Math.min(last,Math.round(start+(a+.5)*height/6)),xx=Math.floor((b+.5)*x*.82/6),k=(yy*x+xx)*4;
-     key.push(...[d[k],d[k+1],d[k+2]].map(v=>v/255));
+    let key=[];for(let a=0;a<12;a++)for(let b=0;b<12;b++){
+     const yy=Math.min(last,Math.round(start+(a+.5)*height/12)),xx=Math.floor((b+.5)*x*.82/12);let rgb=[0,0,0],n=0;for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){const k=(Math.max(start,Math.min(last,yy+dy))*x+Math.max(0,Math.min(x-1,xx+dx)))*4;for(let c=0;c<3;c++)rgb[c]+=d[k+c];n++;}key.push(...rgb.map(v=>v/(255*n)));
     }rows.push({y:start,end:last,key});
    }start=-1;
   }
@@ -80,7 +79,7 @@ function replyAnchors(ctx,x,h,u=x){
      let n=0;for(let yy=y+Math.round(u*.12);yy<Math.min(h,y+Math.round(u*1.1));yy++){if(match(k,yy))n++;else if(n>0)break;}
      best=Math.max(best,n);
     }
-    if(best>=u*.22&&(!out.length||y-out.at(-1).y>u*.18))out.push({y,end:y+Math.round(u*.12)+best});
+    if(best>=u*.08&&(!out.length||y-out.at(-1).y>u*.18))out.push({y,end:y+Math.round(u*.12)+best});
    }start=-1;
   }
  }return out;
@@ -145,7 +144,7 @@ function structuredLines(data,avatars,registry,x,replies=[]){
  for(const l of lines){
   const t=String(l.text||'').trim(), row={text:t,kind:'body',y:l.bbox.y0,x:l.bbox.x0,end:l.bbox.y1};rows.push(row);
   const m=t.match(/^(.*?)\s+(\d{1,2}\/\d{1,2}\/\d{2,4}(?:\s*BE)?[,]?\s*\d{1,2}:\d{2}.*)$/);
-  if(!m)continue;
+  if(!m){const a=avatars.filter(a=>!used.has(a)&&Math.abs(a.y-l.bbox.y0)<x*.22);const rough=t.match(/^(.*?)\s+(\d[\d/]{5,}\s*,?\s*\d{1,2}:\d{2}.*)$/);if(a.length===1&&rough){row.kind='header-unverified';row.username=rough[1];row.timestamp=rough[2];}continue;}
   row.kind='header-candidate';
   const candidates=avatars.filter(a=>!used.has(a)&&Math.abs(a.y-l.bbox.y0)<x*.30);
   if(candidates.length!==1)continue;
@@ -155,12 +154,13 @@ function structuredLines(data,avatars,registry,x,replies=[]){
   const best=ranked[0],second=ranked[1];
   const near=best&&best.d>.12&&best.d<=.16&&(!second||second.d-best.d>=.035)&&[...registry[best.i].votes].some(([n,v])=>v.count>=2&&nearName(n,name));
   let group;
-  if(near||(best&&best.d<=.12&&(!second||second.d-best.d>=.035)))group=registry[best.i];
+  const compatible=best&&[...registry[best.i].votes.keys()].every(n=>n===name||nearName(n,name));
+  if(best&&((best.d<=.025)||(compatible&&best.d<=.10&&(!second||second.d-best.d>=.035))))group=registry[best.i];
   else {group={samples:[],votes:new Map(),id:registry.length+1};registry.push(group);}
   group.samples.push(key);
   const confidence=Number(l.confidence)||0;
   if(name){const vote=group.votes.get(name)||{count:0,sum:0};vote.count++;vote.sum+=confidence;group.votes.set(name,vote);}
-  Object.assign(row,{kind:'header',username:name,timestamp:m[2],near:!!near,group,name,suffix:m[2],distance:best?.d??null,confidence,anchor:{avatarY:candidates[0].y,headerY:l.bbox.y0,avatarEnd:candidates[0].end}});
+  Object.assign(row,{kind:'header',username:name,timestamp:m[2],near:!!near,group,key,name,suffix:m[2],distance:best?.d??null,confidence,anchor:{avatarY:candidates[0].y,headerY:l.bbox.y0,avatarEnd:candidates[0].end}});
  }
  // Visual reply evidence takes precedence over text heuristics.
  for(const a of replies){const head=rows.find(r=>r.kind==='header'&&r.y>=a.end-x*.15&&r.y<=a.end+x*.65);if(!head)continue;for(const r of rows){if(r.kind==='body'&&r.y>=a.y-x*.22&&r.y<head.y)r.kind='reply-visual';}}
@@ -188,10 +188,10 @@ function normalizeTimestamp(s){
 function resolveRows(rows){
  let reused=0;
  const text=rows.map(row=>{
-  if(!row.group)return row.text;
+  if(!row.group){if(row.kind==='header-unverified'||row.kind==='header-candidate'){const m=row.text.match(/^(.*?)\s+(\d[\d/]{5,}(?:\s*BE)?[,]?\s*\d{1,2}:\d{2}.*)$/);if(m)return '[เวลาไม่ยืนยัน: '+m[2]+'] '+m[1];}return row.text;}
   const votes=[...row.group.votes.entries()].sort((a,b)=>b[1].count-a[1].count||b[1].sum-a[1].sum);
   const top=votes[0],next=votes[1];
-  if(!top||top[1].count<2||top[1].sum/top[1].count<65||(next&&next[1].count>=2&&(!nearName(top[0],next[0])||top[1].count<=next[1].count))||top[0]===row.name)return '['+normalizeTimestamp(row.suffix)+'] '+row.name;
+  if(!top||top[1].count<2||top[1].sum/top[1].count<65||(next&&next[1].count>=2&&(!nearName(top[0],next[0])||top[1].count<=next[1].count))||top[0]===row.name||(!nearName(top[0],row.name)&&row.group.samples.some(k=>distance(k,row.key)>.025)))return '['+normalizeTimestamp(row.suffix)+'] '+row.name;
   reused++;return '['+normalizeTimestamp(row.suffix)+'] '+top[0];
  }).join('\n');
  return {text,reused};
@@ -239,7 +239,7 @@ function show(c,start,end,label){
 }
 $('run').onclick=async()=>{
  const files=Array.from($('files').files);if(files.length<1||files.length>20){$('status').textContent='เลือก 1–20 ภาพ';return;}
- $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F2.18 Full-width geometry preview'];
+ $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F2.22 Identity-safe geometry preview'];
  try{
   for(let i=0;i<files.length;i++){
    const next=await decode(files[i]);report.push('ภาพ '+(i+1)+': '+next.canvas.width+'×'+next.canvas.height+' crop='+next.cropped);
