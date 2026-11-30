@@ -174,6 +174,36 @@ function structuredLines(data,avatars,registry,x,replies=[]){
  }
  return {rows,headers};
 }
+// F3.1: partition recognized rows by visual/header boundaries without dropping text.
+function messageBlocks(rows,avatars){
+ const blocks=[];let block={speaker:null,header:null,rows:[]};let pending=[];
+ const flush=()=>{if(block.rows.length)blocks.push(block);};
+ for(const row of rows){
+  if(row.kind==='reply-visual'){pending.push(row);continue;}
+  if(row.kind==='header'||row.kind==='header-candidate'){
+   flush();block={speaker:row.group?.id??null,header:row.y,rows:[...pending,row]};pending=[];
+  }else{block.rows.push(...pending,row);pending=[];}
+ }
+ block.rows.push(...pending);flush();
+ return {blocks:blocks.map(b=>({speaker:b.speaker,header:b.header,start:b.rows[0]?.y??null,end:b.rows.at(-1)?.end??null,lines:b.rows.length,replyLines:b.rows.filter(r=>r.kind==='reply-visual').length})),unmatchedAvatars:avatars.filter(a=>!rows.some(r=>r.anchor?.avatarY===a.y)).map(a=>({id:a.group.id,y:a.y,end:a.end}))};
+}
+// Retry only a visually anchored, already recognized header with malformed time.
+// A retry never replaces body text or changes identity.
+async function retryHeaders(worker,canvas,structured,x,u){
+ const audit=[];
+ for(const row of structured.rows){
+  if(row.kind!=='header'||normalizeTimestamp(row.suffix)!==row.suffix)continue;
+  const top=Math.max(0,Math.floor(row.y-u*.035)),bottom=Math.min(canvas.height,Math.ceil(row.end+u*.035));
+  if(bottom<=top||bottom-top>u*.65)continue;
+  const result=await worker.recognize(canvas,{rectangle:{left:0,top,width:canvas.width,height:bottom-top}},{text:true});
+  const t=String(result.data.text||'').trim().replace(/\s+/g,' ');
+  const m=t.match(/^(.*?)\s+(\d{1,2}\/\d{1,2}\/\d{2,4}(?:\s*BE)?[,]?\s*\d{1,2}:\d{2}\s*(?:AM|PM)?)$/i);
+  const accepted=!!(m&&normalizeTimestamp(m[2])!==m[2]&&nearName(m[1],row.name));
+  audit.push({y:row.y,accepted,original:row.suffix,retry:m?.[2]??null});
+  if(accepted){row.suffix=m[2];row.timestamp=m[2];}
+ }
+ return audit;
+}
 function normalizeTimestamp(s){
  const m=s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})(\s*BE)?[,]?\s*(\d{1,2}):(\d{2})\s*(AM|PM)?$/i);
  if(!m)return s;
@@ -240,7 +270,7 @@ function show(c,start,end,label){
 }
 $('run').onclick=async()=>{
  const files=Array.from($('files').files);if(files.length<1||files.length>20){$('status').textContent='เลือก 1–20 ภาพ';return;}
- $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F3.0 Visual-first speaker registry'];
+ $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F3.1 Message block audit + targeted header retry'];
  try{
   for(let i=0;i<files.length;i++){
    const next=await decode(files[i]);report.push('ภาพ '+(i+1)+': '+next.canvas.width+'×'+next.canvas.height+' crop='+next.cropped);
@@ -290,10 +320,14 @@ $('ocr').onclick=async()=>{
    for(const b of [...reactions,...miniAvatars])maskCtx.fillRect(b.x,b.y,b.width,b.end-b.y);
    const preview=document.createElement('details'),label=document.createElement('summary'),masked=document.createElement('img');label.textContent='Mask preview · textX '+x+' · avatar '+geometry.avatarSize+' · '+(reactions.length+miniAvatars.length)+' ignore zones';masked.style.cssText='display:block;width:100%;height:auto';masked.src=textCanvas.toDataURL('image/png');preview.append(label,masked);strips[i].querySelector('details.mask-preview')?.remove();preview.className='mask-preview';strips[i].append(preview);
    registerVisual(avatars,registry);
-   let result;try{result=await worker.recognize(textCanvas,{}, {blocks:true,text:true});}finally{c.width=c.height=textCanvas.width=textCanvas.height=1;}
-   const structured=structuredLines(result.data,avatars,registry,x,replies);
+   let result,structured,headerRetries=[];
+   try{
+    result=await worker.recognize(textCanvas,{}, {blocks:true,text:true});
+    structured=structuredLines(result.data,avatars,registry,x,replies);
+    try{headerRetries=await retryHeaders(worker,textCanvas,structured,x,u);}catch(e){headerRetries.push({error:String(e)});}
+   }finally{c.width=c.height=textCanvas.width=textCanvas.height=1;}
    // Reaction pixels are excluded before OCR; do not discard any recognized text by pattern.
-   audit.push({strip:i+1,textX:x,geometry,height:h,visualBands:bands,replyAnchors:replies,reactionBoxes:reactions,miniAvatarBoxes:miniAvatars,visualSpeakers:avatars.map(a=>({id:a.group.id,y:a.y,end:a.end})),avatarCandidates:avatars.length,headers:structured.headers,reused:0,registrySize:registry.length,chars:structured.rows.map(r=>r.text).join('\n').length});
+   audit.push({strip:i+1,textX:x,geometry,height:h,visualBands:bands,replyAnchors:replies,reactionBoxes:reactions,miniAvatarBoxes:miniAvatars,visualSpeakers:avatars.map(a=>({id:a.group.id,y:a.y,end:a.end})),messageBlocks:messageBlocks(structured.rows,avatars),headerRetries,avatarCandidates:avatars.length,headers:structured.headers,reused:0,registrySize:registry.length,chars:structured.rows.map(r=>r.text).join('\n').length});
    $('status').textContent=$('status').textContent.split('\nOCR audit:')[0]+'\nOCR audit: '+JSON.stringify(audit);
    const raw=structured.rows.map(r=>r.text).join('\n');
    if(i&&strips[i-1].textContent.includes('รอยต่อไม่ปลอดภัย'))parts.push('[รอยต่อไม่ยืนยัน — อาจมีข้อความซ้ำ]');
