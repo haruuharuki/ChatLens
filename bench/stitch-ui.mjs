@@ -257,6 +257,34 @@ function safeCut(a,b,shift,start){
  }
  return best;
 }
+// F3.2: independent visual candidate segmentation, no OCR dependency.
+function buildVisualBlocks(height,u,avatars,replies,bands){
+ const blocks=[];let prev=0;
+ for(const a of avatars){
+  if(a.y<0||a.y>=height||(a.y<u*.25&&a.end-a.y<u*.75))continue;
+  const reply=replies.filter(r=>r.y>=prev&&r.y<a.y&&a.y-r.end<=u*.65).at(-1);
+  const header=bands.find(b=>b[0]>=a.y-u*.15&&b[0]<=a.y+u*.35);
+  const start=Math.max(prev,0,reply?Math.min(reply.y,...bands.filter(b=>b[0]>=reply.y-u*.35&&b[0]<a.y).map(b=>b[0])):Math.min(a.y,header?.[0]??a.y));
+  if(!blocks.length&&start>0)blocks.push({start:0,end:start,kind:'continuation',header:null,reply:null});
+  if(blocks.length)blocks.at(-1).end=start;
+  blocks.push({start,end:height,kind:'message',avatarY:a.y,header:header??null,reply:reply?[start,header?.[0]??a.y]:null});prev=a.y;
+ }
+ if(!blocks.length)blocks.push({start:0,end:height,kind:'continuation',header:null,reply:null});
+ return blocks.map(b=>({...b,body:[Math.min(b.end,b.header?.[1]??b.start),b.end]}));
+}
+function visualBlockPreview(section,strip,geometry,avatars,replies){
+ const {textX:x,unit:u}=geometry,h=strip.height,w=strip.width;if(!x||!u)return [];
+ const ctx=strip.getContext('2d'),d=ctx.getImageData(x,0,w-x,h).data,bands=[];let start=-1,last=-1;
+ for(let y=0;y<=h;y++){let n=0;if(y<h)for(let j=0;j<w-x;j++){const k=(y*(w-x)+j)*4;if(Math.max(d[k],d[k+1],d[k+2])>105)n++;}
+ if(n>=3){if(start<0)start=y;last=y;}if(start>=0&&(y-last>Math.max(2,u*.06)||y===h)){bands.push([start,last+1]);start=-1;}}
+ const blocks=buildVisualBlocks(h,u,avatars,replies,bands);
+ const details=document.createElement('details'),summary=document.createElement('summary');summary.textContent='Visual blocks before OCR · '+blocks.length+' · OCR calls 0';details.append(summary);
+ const wrap=document.createElement('div');wrap.style.position='relative';const img=document.createElement('img');img.src=section.querySelector('img').src;img.style.cssText='display:block;width:100%;height:auto';wrap.append(img);
+ const rect=(y,end,left,width,color,label)=>{if(end<=y)return;const e=document.createElement('div');e.style.cssText='position:absolute;box-sizing:border-box;pointer-events:none;border:1px solid '+color+';top:'+100*y/h+'%;height:'+100*(end-y)/h+'%;left:'+100*left/w+'%;width:'+100*width/w+'%;color:'+color+';font:10px system-ui';e.textContent=label;wrap.append(e);};
+ blocks.forEach((b,i)=>{rect(b.start,b.end,0,w,'#55aaff','B'+(i+1)+' '+b.kind);if(b.header)rect(...b.header,x,w-x,'#ffb020','Header candidate');if(b.reply)rect(...b.reply,x,w-x,'#c084fc','Reply');rect(...b.body,x,w-x,'#55aaff','Body');});
+ for(const a of avatars)rect(a.y,Math.min(h,a.end),0,x,'#22ff88','Avatar');for(const z of [...reactionBoxes(ctx,x,h,w,u),...miniAvatarBoxes(ctx,x,h,replies)])rect(z.y,z.end,x+z.x,z.width,'#ff5577','Ignore');
+ details.append(wrap);section.append(details);return blocks;
+}
 function show(c,start,end,label){
  const height=end-start;if(height<=0)return;
  const section=document.createElement('section'),p=document.createElement('p');
@@ -266,11 +294,11 @@ function show(c,start,end,label){
  stripEvidence.set(section,{avatars,replies,geometry});p.textContent=label;section.append(p);
  // Encode each retained strip independently; release the full-size canvas.
  const strip=document.createElement('canvas');strip.width=c.width;strip.height=height;strip.getContext('2d').drawImage(c,0,start,c.width,height,0,0,c.width,height);
- const img=document.createElement('img');img.style.cssText='display:block;width:100%;height:auto';img.alt=label;img.src=strip.toDataURL('image/png');section.append(img); const debug=document.createElement('details'),summary=document.createElement('summary');summary.textContent='Geometry before OCR · '+JSON.stringify(geometry);debug.append(summary);const overlay=document.createElement('canvas');overlay.width=c.width;overlay.height=height;const dc=overlay.getContext('2d');dc.drawImage(strip,0,0);if(x){dc.fillStyle='rgba(255,70,70,.16)';dc.fillRect(0,0,x,height);dc.strokeStyle='#22ff88';dc.lineWidth=3;dc.beginPath();dc.moveTo(x,0);dc.lineTo(x,height);dc.stroke();dc.strokeStyle='#ffb020';for(const a of avatars)dc.strokeRect(1,a.y,x-2,Math.min(height,a.end)-a.y);dc.strokeStyle='#55aaff';for(const a of replies)dc.strokeRect(1,a.y,x-2,Math.min(height,a.end)-a.y);for(const b of [...reactionBoxes(strip.getContext('2d'),x,height,c.width,u),...miniAvatarBoxes(strip.getContext('2d'),x,height,replies)]){dc.strokeStyle='#ff5577';dc.strokeRect(x+b.x,b.y,b.width,b.end-b.y);}}const di=document.createElement('img');di.alt='Geometry overlay';di.style.cssText='display:block;width:100%;height:auto';di.src=overlay.toDataURL('image/png');debug.append(di);section.append(debug);overlay.width=overlay.height=1;$('preview').append(section);strip.width=1;strip.height=1;
+ const img=document.createElement('img');img.style.cssText='display:block;width:100%;height:auto';img.alt=label;img.src=strip.toDataURL('image/png');section.append(img); const blocks=visualBlockPreview(section,strip,geometry,avatars,replies); stripEvidence.get(section).visualBlocks=blocks; const debug=document.createElement('details'),summary=document.createElement('summary');summary.textContent='Geometry before OCR · '+JSON.stringify(geometry);debug.append(summary);const overlay=document.createElement('canvas');overlay.width=c.width;overlay.height=height;const dc=overlay.getContext('2d');dc.drawImage(strip,0,0);if(x){dc.fillStyle='rgba(255,70,70,.16)';dc.fillRect(0,0,x,height);dc.strokeStyle='#22ff88';dc.lineWidth=3;dc.beginPath();dc.moveTo(x,0);dc.lineTo(x,height);dc.stroke();dc.strokeStyle='#ffb020';for(const a of avatars)dc.strokeRect(1,a.y,x-2,Math.min(height,a.end)-a.y);dc.strokeStyle='#55aaff';for(const a of replies)dc.strokeRect(1,a.y,x-2,Math.min(height,a.end)-a.y);for(const b of [...reactionBoxes(strip.getContext('2d'),x,height,c.width,u),...miniAvatarBoxes(strip.getContext('2d'),x,height,replies)]){dc.strokeStyle='#ff5577';dc.strokeRect(x+b.x,b.y,b.width,b.end-b.y);}}const di=document.createElement('img');di.alt='Geometry overlay';di.style.cssText='display:block;width:100%;height:auto';di.src=overlay.toDataURL('image/png');debug.append(di);section.append(debug);overlay.width=overlay.height=1;$('preview').append(section);strip.width=1;strip.height=1;
 }
 $('run').onclick=async()=>{
  const files=Array.from($('files').files);if(files.length<1||files.length>20){$('status').textContent='เลือก 1–20 ภาพ';return;}
- $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F3.1 Message block audit + targeted header retry'];
+ $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F3.2 Visual block preview (OCR unchanged)'];
  try{
   for(let i=0;i<files.length;i++){
    const next=await decode(files[i]);report.push('ภาพ '+(i+1)+': '+next.canvas.width+'×'+next.canvas.height+' crop='+next.cropped);
@@ -284,6 +312,7 @@ $('run').onclick=async()=>{
    }prev=next;$('status').textContent=report.join('\n');await new Promise(r=>setTimeout(r,0));
   }
   if(prev)show(prev.canvas,start,prev.canvas.height,'ภาพสุดท้าย');
+  report.push('Visual blocks (OCR calls 0): '+JSON.stringify([...$('preview').querySelectorAll('section')].map(s=>stripEvidence.get(s)?.visualBlocks??[])));
  }catch(e){report.push('Error: '+String(e));}
  finally{if(prev){prev.canvas.width=1;prev.canvas.height=1;}$('status').textContent=report.join('\n');$('run').disabled=false;$('files').disabled=false;$('copy').disabled=false;$('ocr').disabled=!$('preview').querySelector('img');}
 };
