@@ -26,7 +26,7 @@ function layoutGeometry(ctx,w,h){
  }
  const textX=best?Math.max(1,best.x-Math.max(5,Math.round(w*.006))):0;
  if(!textX)return {textX:0,avatarSize:0,unit:0,score:0,fallback:true};
- const bands=[];let start=-1,last=-1;
+ const bands=[],ink=new Uint32Array(h);let start=-1,last=-1;
  for(let y=0;y<h;y++){
   let n=0;for(let x=0;x<textX;x++)if(ink(x,y))n++;
   if(n>=textX*.12){if(start<0)start=y;last=y;}
@@ -258,26 +258,43 @@ function safeCut(a,b,shift,start){
  return best;
 }
 // F3.2: independent visual candidate segmentation, no OCR dependency.
-function buildVisualBlocks(height,u,avatars,replies,bands){
- const blocks=[];let prev=0;
- for(const a of avatars){
-  if(a.y<0||a.y>=height||(a.y<u*.25&&a.end-a.y<u*.75))continue;
-  const reply=replies.filter(r=>r.y>=prev&&r.y<a.y&&a.y-r.end<=u*.65).at(-1);
-  const header=bands.find(b=>b[0]>=a.y-u*.15&&b[0]<=a.y+u*.35);
-  const start=Math.max(prev,0,reply?Math.min(reply.y,...bands.filter(b=>b[0]>=reply.y-u*.35&&b[0]<a.y).map(b=>b[0])):Math.min(a.y,header?.[0]??a.y));
+function buildVisualBlocks(height,u,avatars,replies,bands,ink=[]){
+ const anchors=avatars.filter(a=>a.y>=0&&a.y<height&&!(a.y<u*.25&&a.end-a.y<u*.75)).sort((a,b)=>a.y-b.y);
+ const candidates=anchors.map(a=>bands.find(b=>b[0]>=a.y-u*.15&&b[0]<=a.y+u*.35));
+ const sizes=candidates.filter(Boolean).map(b=>b[1]-b[0]).filter(n=>n>=u*.15&&n<=u*.60).sort((a,b)=>a-b);
+ const typical=sizes.length>=3?sizes[Math.floor(sizes.length/2)]:u*.43;
+ const blocks=[];let prevEnd=0;
+ for(let i=0;i<anchors.length;i++){
+  const a=anchors[i],raw=candidates[i];let header=raw??null,headerUncertain=false;
+  if(raw&&raw[1]-raw[0]>typical*1.5){
+   const lo=Math.ceil(raw[0]+typical*.75),hi=Math.min(raw[1]-1,Math.floor(raw[0]+typical*1.25));
+   let cut=-1,best=Infinity;
+   for(let y=lo;y<=hi;y++){
+    if(ink[y]===undefined)continue;
+    const score=ink[y]+Math.abs(y-(raw[0]+typical))*.1;
+    if(score<best){best=score;cut=y;}
+   }
+   const peak=Math.max(1,...ink.slice(raw[0],raw[1]));
+   if(cut>=0&&ink[cut]<=peak*.12)header=[raw[0],cut];
+   else {header=null;headerUncertain=true;}
+  }
+  const headY=raw?.[0]??a.y;
+  const reply=replies.filter(r=>r.y>=prevEnd&&r.y<headY&&a.y-r.end<=u*.65&&r.end<=a.y+u*.15).at(-1);
+  const replyStart=reply?Math.min(reply.y,...bands.filter(b=>b[0]>=Math.max(prevEnd,reply.y-u*.35)&&b[0]<headY&&b[1]<=headY).map(b=>b[0])):null;
+  const start=Math.max(0,replyStart??Math.min(a.y,headY));
   if(!blocks.length&&start>0)blocks.push({start:0,end:start,kind:'continuation',header:null,reply:null});
   if(blocks.length)blocks.at(-1).end=start;
-  blocks.push({start,end:height,kind:'message',avatarY:a.y,header:header??null,reply:reply?[start,header?.[0]??a.y]:null});prev=a.y;
+  blocks.push({start,end:height,kind:'message',avatarY:a.y,header,headerUncertain,reply:reply?[start,headY]:null});prevEnd=a.end;
  }
  if(!blocks.length)blocks.push({start:0,end:height,kind:'continuation',header:null,reply:null});
- return blocks.map(b=>({...b,body:[Math.min(b.end,b.header?.[1]??b.start),b.end]}));
+ return blocks.map(b=>({...b,body:[Math.min(b.end,b.header?.[1]??b.reply?.[1]??b.start),b.end]}));
 }
 function visualBlockPreview(section,strip,geometry,avatars,replies){
  const {textX:x,unit:u}=geometry,h=strip.height,w=strip.width;if(!x||!u)return [];
  const ctx=strip.getContext('2d'),d=ctx.getImageData(x,0,w-x,h).data,bands=[];let start=-1,last=-1;
  for(let y=0;y<=h;y++){let n=0;if(y<h)for(let j=0;j<w-x;j++){const k=(y*(w-x)+j)*4;if(Math.max(d[k],d[k+1],d[k+2])>105)n++;}
- if(n>=3){if(start<0)start=y;last=y;}if(start>=0&&(y-last>Math.max(2,u*.06)||y===h)){bands.push([start,last+1]);start=-1;}}
- const blocks=buildVisualBlocks(h,u,avatars,replies,bands);
+ if(y<h)ink[y]=n;if(n>=3){if(start<0)start=y;last=y;}if(start>=0&&(y-last>Math.max(2,u*.06)||y===h)){bands.push([start,last+1]);start=-1;}}
+ const blocks=buildVisualBlocks(h,u,avatars,replies,bands,ink);
  const details=document.createElement('details'),summary=document.createElement('summary');summary.textContent='Visual blocks before OCR · '+blocks.length+' · OCR calls 0';details.append(summary);
  const wrap=document.createElement('div');wrap.style.position='relative';const img=document.createElement('img');img.src=section.querySelector('img').src;img.style.cssText='display:block;width:100%;height:auto';wrap.append(img);
  const rect=(y,end,left,width,color,label)=>{if(end<=y)return;const e=document.createElement('div');e.style.cssText='position:absolute;box-sizing:border-box;pointer-events:none;border:1px solid '+color+';top:'+100*y/h+'%;height:'+100*(end-y)/h+'%;left:'+100*left/w+'%;width:'+100*width/w+'%;color:'+color+';font:10px system-ui';e.textContent=label;wrap.append(e);};
@@ -298,7 +315,7 @@ function show(c,start,end,label){
 }
 $('run').onclick=async()=>{
  const files=Array.from($('files').files);if(files.length<1||files.length>20){$('status').textContent='เลือก 1–20 ภาพ';return;}
- $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F3.2 Visual block preview (OCR unchanged)'];
+ $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F3.2.2 Header boundary + reply ownership (OCR unchanged)'];
  try{
   for(let i=0;i<files.length;i++){
    const next=await decode(files[i]);report.push('ภาพ '+(i+1)+': '+next.canvas.width+'×'+next.canvas.height+' crop='+next.cropped);
