@@ -202,12 +202,30 @@ function headerComponents(ctx,x,w,u,band){
  const nameRight=badge?.left??time?.left??right;
  return {top,bottom,username:{left,right:nameRight},badge,timestamp:time};
 }
+// F3.5: preserve original OCR spacing when its prefix agrees with visual components.
+function joinComponentWords(words,height){
+ const sorted=[...words].sort((a,b)=>a.bbox.x0-b.bbox.x0);
+ let out='',prev=null;
+ for(const w of sorted){
+  const t=String(w.text||'').trim();if(!t)continue;
+  const gap=prev?w.bbox.x0-prev.bbox.x1:0;
+  const thaiJoin=prev&&/[\u0E00-\u0E7F]$/u.test(out)&&/^[\u0E00-\u0E7F]/u.test(t)&&gap<=Math.max(2,height*.14);
+  out+=(out&&!thaiJoin?' ':'')+t;prev=w;
+ }return out;
+}
+function prefixSpacing(original,component){
+ const target=component.replace(/\s/g,'');
+ if(!target||!String(original||'').replace(/\s/g,'').startsWith(target))return component;
+ let n=0,out='';
+ for(const c of String(original)){out+=c;if(!/\s/u.test(c))n+=c.length;if(n>=target.length)return out.trim();}
+ return component;
+}
 function componentText(line,box){
  if(!box)return {text:'',crossing:false};
  const words=(line.words||[]).filter(w=>w.bbox&&String(w.text||'').trim());
  const inside=words.filter(w=>w.bbox.x0>=box.left-2&&w.bbox.x1<=box.right+2);
  const crossing=words.some(w=>w.bbox.x1>box.left+2&&w.bbox.x0<box.right-2&&!inside.includes(w));
- return {text:inside.map(w=>String(w.text).trim()).join(' '),crossing};
+ return {text:joinComponentWords(inside,Math.max(1,line.bbox.y1-line.bbox.y0)),crossing};
 }
 function castVote(row){
  if(!row.group||!row.name||row.nameUncertain||row.group.partial)return;
@@ -227,8 +245,17 @@ function recoverClipped(registry,batches){
  for(const b of batches)for(const r of b.rows){
   if(!r.group?.partial||!r.clipFraction||r.clipFraction<.55||!r.key)continue;
   const ranked=registry.filter(g=>!g.partial&&!g.merged&&g.votes.size).map(g=>({g,d:Math.min(...g.samples.map(k=>partialDistance(r.key,k,r.clipFraction)))})).sort((a,b)=>a.d-b.d);
-  const best=ranked[0],next=ranked[1],ok=!!(best&&best.d<=.045&&(!next||next.d-best.d>=.025));
-  audit.push({from:r.group.id,to:best?.g.id??null,d:best?.d??null,margin:next&&best?next.d-best.d:null,accepted:ok,fraction:r.clipFraction});
+  const best=ranked[0],next=ranked[1],margin=next&&best?next.d-best.d:null;
+  // Borderline partial matches need layout evidence from the next message.
+  const index=b.rows.indexOf(r),adjacent=b.rows.slice(index+1).find(q=>q.kind==='header');
+  const a=r.components,c=adjacent?.components;
+  const width=p=>p?p.right-p.left:0;
+  const similar=(p,q)=>width(p)>0&&width(q)>0&&Math.abs(width(p)-width(q))/Math.max(width(p),width(q))<=.12;
+  const layoutSupport=!!(best&&adjacent?.group===best.g&&a?.badge&&c?.badge&&similar(a.badge,c.badge)&&similar(a.username,c.username));
+  const strict=!!(best&&best.d<=.045&&(!next||margin>=.025));
+  const corroborated=!!(best&&best.d<=.060&&margin!==null&&margin>=.070&&layoutSupport);
+  const ok=strict||corroborated;
+  audit.push({from:r.group.id,to:best?.g.id??null,d:best?.d??null,margin:next&&best?next.d-best.d:null,accepted:ok,fraction:r.clipFraction,layoutSupport,rule:strict?'strict':corroborated?'corroborated':'reject'});
   if(ok){r.group=best.g;r.recoveredIdentity=true;r.nameUncertain=true;}
  }return audit;
 }
@@ -237,7 +264,7 @@ function structuredLines(data,avatars,registry,x,replies=[],visualBlocks=[],u=x)
  const rows=[];let headers=0;const used=new Set();
  if(!lines.length)return {rows:[{text:String(data.text||'').trim()}],headers};
  for(const l of lines){
-  const t=String(l.text||'').trim(),row={text:t,kind:'body',y:l.bbox.y0,x:l.bbox.x0,end:l.bbox.y1};rows.push(row);
+  const t=String(l.text||'').trim(),row={text:t,kind:'body',y:l.bbox.y0,x:l.bbox.x0,right:l.bbox.x1,end:l.bbox.y1,ocrConfidence:Number(l.confidence)||0};rows.push(row);
   const candidates=avatars.filter(a=>!used.has(a)&&Math.abs(a.y-row.y)<x*.30);
   const m=t.match(/^(.*?)\s+(\d{1,2}\/\d{1,2}\/\d{2,4}(?:\s*BE)?[,]?\s*\d{1,2}:\d{2}.*)$/);
   const rough=t.match(/^(.*?)\s+(\d[\d/]{5,}.*?\d{1,2}:\d{2}.*)$/);
@@ -257,11 +284,11 @@ function structuredLines(data,avatars,registry,x,replies=[],visualBlocks=[],u=x)
   if(components?.badge){
    const n=componentText(l,components.username),b=componentText(l,components.badge);
    badge=b.text||badge||'visual-badge';
-   if(n.text&&!n.crossing){name=n.text;nameUncertain=!!a.clippedTop;}
+   if(n.text&&!n.crossing){name=prefixSpacing(rawName||t,n.text);nameUncertain=!!a.clippedTop;}
    else {nameUncertain=true;nameNeedsRetry=!a.clippedTop;}
   }else if(!match&&components?.timestamp){
    const n=componentText(l,components.username);
-   if(n.text&&!n.crossing){name=n.text;nameUncertain=!!a.clippedTop;}
+   if(n.text&&!n.crossing){name=prefixSpacing(rawName||t,n.text);nameUncertain=!!a.clippedTop;}
   }
   if(components?.timestamp){
    const v=componentText(l,components.timestamp);
@@ -295,32 +322,83 @@ function messageBlocks(rows,avatars){
 }
 // Retry only a visually anchored, already recognized header with malformed time.
 // A retry never replaces body text or changes identity.
+function dominantDate(rows){
+ const dates=rows.filter(r=>r.kind==='header'&&validTimestamp(r.suffix)).map(r=>normalizeTimestamp(r.suffix).slice(0,10));
+ const counts=new Map();for(const d of dates)counts.set(d,(counts.get(d)||0)+1);
+ const top=[...counts].sort((a,b)=>b[1]-a[1])[0];
+ return top&&top[1]>=4&&top[1]/dates.length>=.8?top[0]:null;
+}
+function dateOutlier(s,expected){
+ if(!expected||!validTimestamp(s))return false;
+ return Math.abs(Date.parse(normalizeTimestamp(s).slice(0,10))-Date.parse(expected))>86400000;
+}
+function cleanTimestamp(s){return String(s||'').trim().replace(/\s*([/:,])\s*/g,'$1').replace(/\s+/g,' ');}
+function timestampCandidate(s,expected){
+ const t=cleanTimestamp(s);
+ return validTimestamp(t)&&!dateOutlier(t,expected)?t:null;
+}
+// Single-line retry: a padded, enlarged crop; restore default full-strip PSM.
+async function retryLine(worker,canvas,box){
+ const left=Math.max(0,Math.floor(box.left)),top=Math.max(0,Math.floor(box.top));
+ const right=Math.min(canvas.width,Math.ceil(box.right)),bottom=Math.min(canvas.height,Math.ceil(box.bottom));
+ if(right<=left||bottom<=top)return {text:'',confidence:0};
+ const c=document.createElement('canvas'),pad=12;
+ c.width=(right-left)*2+pad*2;c.height=(bottom-top)*2+pad*2;
+ const ctx=c.getContext('2d');ctx.fillStyle='rgb(26,26,30)';ctx.fillRect(0,0,c.width,c.height);
+ ctx.drawImage(canvas,left,top,right-left,bottom-top,pad,pad,(right-left)*2,(bottom-top)*2);
+ try{
+  await worker.setParameters({tessedit_pageseg_mode:'7'});
+  const r=await worker.recognize(c,{}, {text:true});
+  return {text:String(r.data.text||'').trim().replace(/\s+/g,' '),confidence:Number(r.data.confidence)||0};
+ }finally{
+  c.width=c.height=1;
+  await worker.setParameters({tessedit_pageseg_mode:'6'});
+ }
+}
 async function retryHeaders(worker,canvas,structured,x,u){
- const audit=[];
+ const audit=[],expected=dominantDate(structured.rows);
  for(const row of structured.rows){
   if(row.kind!=='header')continue;
   const band=row.components,top=Math.max(0,Math.floor((band?.top??row.y)-u*.035)),bottom=Math.min(canvas.height,Math.ceil((band?.bottom??row.end)+u*.035));
   if(bottom<=top||bottom-top>u*.65)continue;
-  const read=async box=>{
-   const left=Math.max(0,Math.floor((box?.left??0)-u*.02)),right=Math.min(canvas.width,Math.ceil((box?.right??canvas.width)+u*.02));
-   if(right<=left)return {text:'',confidence:0};
-   const r=await worker.recognize(canvas,{rectangle:{left,top,width:right-left,height:bottom-top}},{text:true});
-   return {text:String(r.data.text||'').trim().replace(/\s+/g,' '),confidence:Number(r.data.confidence)||0};
-  };
+  const read=box=>retryLine(worker,canvas,{left:(box?.left??0)-u*.02,top,right:(box?.right??canvas.width)+u*.02,bottom});
   if(row.nameNeedsRetry&&band?.username){
    const v=await read(band.username),accepted=!!(v.text&&v.confidence>=55);
-   audit.push({y:row.y,component:'username',accepted,retry:v.text});
+   audit.push({y:row.y,component:'username',accepted,retry:v.text,confidence:v.confidence});
    if(accepted){row.name=row.username=v.text;row.nameUncertain=false;row.confidence=v.confidence;}
   }
-  if(validTimestamp(row.suffix))continue;
+  const outlier=dateOutlier(row.suffix,expected);
+  if(validTimestamp(row.suffix)&&!outlier)continue;
   const v=await read(band?.timestamp||null);
-  const m=v.text.match(/^(.*?)\s+(\d{1,2}\/\d{1,2}\/\d{2,4}(?:\s*BE)?[,]?\s*\d{1,2}:\d{2}\s*(?:AM|PM)?)$/i);
+  const m=v.text.match(/^(.*?)\s+(\d{1,2}\s*\/\s*\d{1,2}\s*\/\s*\d{2,4}(?:\s*BE)?\s*[,]?\s*\d{1,2}\s*:\s*\d{2}\s*(?:AM|PM)?)$/i);
   const candidate=band?.timestamp?v.text:m?.[2]||'';
-  const accepted=!!(validTimestamp(candidate)&&(band?.timestamp||(m&&row.name&&nearName(m[1],row.name))));
-  audit.push({y:row.y,component:'timestamp',accepted,original:row.suffix,retry:candidate});
-  if(accepted)row.suffix=row.timestamp=candidate;
+  const valid=timestampCandidate(candidate,expected);
+  const accepted=!!(valid&&v.confidence>=55&&(band?.timestamp||(m&&row.name&&nearName(m[1],row.name))));
+  audit.push({y:row.y,component:'timestamp',reason:outlier?'date-outlier':'invalid-format',expected,accepted,original:row.suffix,retry:candidate,confidence:v.confidence});
+  if(accepted)row.suffix=row.timestamp=valid;
  }
  return audit;
+}
+function suspiciousBody(row,neighbors){
+ if(row.kind!=='body'||!Number.isFinite(row.right)||row.end<=row.y)return false;
+ return /^[A-Z]{2,5}\s+[A-Z]{3,12}$/.test(row.text.trim())&&row.ocrConfidence<90&&neighbors.some(r=>r?.kind==='body'&&/[\u0E01-\u0E5B]{2}/u.test(r.text));
+}
+function acceptBodyRetry(row,v){
+ const thai=(v.text.match(/[\u0E01-\u0E5B]/gu)||[]).length,letters=(v.text.match(/\p{L}/gu)||[]).length;
+ return thai>=4&&thai/Math.max(1,letters)>=.7&&v.confidence>=65&&v.confidence>=row.ocrConfidence+5;
+}
+async function retryBodies(worker,canvas,structured,u){
+ const audit=[],rows=structured.rows;
+ for(let i=0;i<rows.length&&audit.length<2;i++){
+  const row=rows[i],neighbors=rows.slice(Math.max(0,i-4),i+5).filter(q=>q!==row);
+  if(!suspiciousBody(row,neighbors))continue;
+  const top=Math.max(0,row.y-u*.045,rows[i-1]?.end??0),bottom=Math.min(canvas.height,row.end+u*.045,rows[i+1]?.y??canvas.height);
+  if(top>row.y||bottom<row.end||bottom-top>u*.8)continue;
+  const v=await retryLine(worker,canvas,{left:row.x-u*.05,right:row.right+u*.12,top,bottom});
+  const accepted=acceptBodyRetry(row,v);
+  audit.push({y:row.y,original:row.text,originalConfidence:row.ocrConfidence,retry:v.text,confidence:v.confidence,accepted});
+  if(accepted)row.resolvedText=v.text;
+ }return audit;
 }
 function normalizeTimestamp(s){
  const m=s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})(\s*BE)?[,]?\s*(\d{1,2}):(\d{2})\s*(AM|PM)?$/i);
@@ -337,7 +415,7 @@ function normalizeTimestamp(s){
 function resolveRows(rows){
  let reused=0;
  const text=rows.map(row=>{
-  if(!row.group){if(row.kind==='header-unverified'||row.kind==='header-candidate'){const m=row.text.match(/^(.*?)\s+(\d[\d/]{5,}(?:\s*BE)?[,]?\s*\d{1,2}:\d{2}.*)$/);if(m)return '[เวลาไม่ยืนยัน: '+m[2]+'] '+m[1];}return row.text;}
+  if(!row.group){if(row.kind==='header-unverified'||row.kind==='header-candidate'){const m=row.text.match(/^(.*?)\s+(\d[\d/]{5,}(?:\s*BE)?[,]?\s*\d{1,2}:\d{2}.*)$/);if(m)return '[เวลาไม่ยืนยัน: '+m[2]+'] '+m[1];}return row.resolvedText??row.text;}
   const votes=[...row.group.votes.entries()].sort((a,b)=>b[1].count-a[1].count||b[1].sum-a[1].sum);
   const top=votes[0],next=votes[1];
   const stable=!!(top&&(!next||(top[1].count>=2&&top[1].sum/top[1].count>=65&&top[1].count>next[1].count&&!(next[1].count>=2&&!nearName(top[0],next[0])))));
@@ -437,7 +515,7 @@ function show(c,start,end,label){
 }
 $('run').onclick=async()=>{
  const files=Array.from($('files').files);if(files.length<1||files.length>20){$('status').textContent='เลือก 1–20 ภาพ';return;}
- $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F3.4 visual header components + clipped identity + timestamp validation'];
+ $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F3.5 selective OCR + Thai name spacing + corroborated identity'];
  try{
   for(let i=0;i<files.length;i++){
    const next=await decode(files[i]);report.push('ภาพ '+(i+1)+': '+next.canvas.width+'×'+next.canvas.height+' crop='+next.cropped);
@@ -489,15 +567,16 @@ $('ocr').onclick=async()=>{
    for(const b of [...reactions,...miniAvatars])maskCtx.fillRect(b.x,b.y,b.width,b.end-b.y);
    const preview=document.createElement('details'),label=document.createElement('summary'),masked=document.createElement('img');label.textContent='Mask preview · textX '+x+' · avatar '+geometry.avatarSize+' · '+(reactions.length+miniAvatars.length)+' ignore zones';masked.style.cssText='display:block;width:100%;height:auto';masked.src=textCanvas.toDataURL('image/png');preview.append(label,masked);strips[i].querySelector('details.mask-preview')?.remove();preview.className='mask-preview';strips[i].append(preview);
    registerVisual(avatars,registry);
-   let result,structured,headerRetries=[];
+   let result,structured,headerRetries=[],bodyRetries=[];
    try{
     result=await worker.recognize(textCanvas,{}, {blocks:true,text:true});
     structured=structuredLines(result.data,avatars,registry,x,replies,evidence?.visualBlocks||[],u);
     try{headerRetries=await retryHeaders(worker,textCanvas,structured,x,u);}catch(e){headerRetries.push({error:String(e)});}
     for(const row of structured.rows)if(row.kind==='header')castVote(row);
+    try{bodyRetries=await retryBodies(worker,textCanvas,structured,u);}catch(e){bodyRetries.push({error:String(e)});}
    }finally{c.width=c.height=textCanvas.width=textCanvas.height=1;}
    // Reaction pixels are excluded before OCR; do not discard any recognized text by pattern.
-   audit.push({strip:i+1,textX:x,geometry,height:h,visualBands:bands,replyAnchors:replies,reactionBoxes:reactions,miniAvatarBoxes:miniAvatars,visualSpeakers:avatars.map(a=>({id:a.group.id,y:a.y,end:a.end,distance:a.distance,source:retained.includes(a)?'retained':'local'})),visualBlocks:evidence?.visualBlocks||[],messageBlocks:messageBlocks(structured.rows,avatars),headerRetries,avatarCandidates:avatars.length,headers:structured.headers,reused:0,registrySize:registry.length,chars:structured.rows.map(r=>r.text).join('\n').length});
+   audit.push({strip:i+1,textX:x,geometry,height:h,visualBands:bands,replyAnchors:replies,reactionBoxes:reactions,miniAvatarBoxes:miniAvatars,visualSpeakers:avatars.map(a=>({id:a.group.id,y:a.y,end:a.end,distance:a.distance,source:retained.includes(a)?'retained':'local'})),visualBlocks:evidence?.visualBlocks||[],messageBlocks:messageBlocks(structured.rows,avatars),headerRetries,bodyRetries,avatarCandidates:avatars.length,headers:structured.headers,reused:0,registrySize:registry.length,chars:structured.rows.map(r=>r.text).join('\n').length});
    $('status').textContent=$('status').textContent.split('\nOCR audit:')[0]+'\nOCR audit: '+JSON.stringify(audit);
    const raw=structured.rows.map(r=>r.text).join('\n');
    if(i&&strips[i-1].textContent.includes('รอยต่อไม่ปลอดภัย'))parts.push('[รอยต่อไม่ยืนยัน — อาจมีข้อความซ้ำ]');
@@ -510,7 +589,7 @@ $('ocr').onclick=async()=>{
   for(const b of batches)for(const r of b.rows)if(r.group&&!validTimestamp(r.suffix))r.dateUncertain=true;
   const dates=batches.flatMap(b=>b.rows).filter(r=>r.group).map(r=>normalizeTimestamp(r.suffix)).filter(t=>/^\d{4}-\d{2}-\d{2} /.test(t));
   const counts=new Map();for(const t of dates){const d=t.slice(0,10);counts.set(d,(counts.get(d)||0)+1);}const dominant=[...counts].sort((a,b)=>b[1]-a[1])[0];
-  if(dominant&&dominant[1]>=4&&dominant[1]/dates.length>=.8)for(const b of batches)for(const r of b.rows){if(!r.group)continue;const t=normalizeTimestamp(r.suffix);if(/^\d{4}-\d{2}-\d{2} /.test(t)&&t.slice(0,10)!==dominant[0])r.dateUncertain=true;}
+  if(dominant&&dominant[1]>=4&&dominant[1]/dates.length>=.8)for(const b of batches)for(const r of b.rows){if(!r.group)continue;const t=normalizeTimestamp(r.suffix);if(dateOutlier(r.suffix,dominant[0]))r.dateUncertain=true;}
   for(let i=0;i<batches.length;i++){
    const b=batches[i],resolved=resolveRows(b.rows.map((r,j,arr)=>r.kind==='reply-visual'?{...r,text:(arr[j-1]?.kind==='reply-visual'?'  ':'> Reply: ')+r.text}:r));
    parts[b.index]=resolved.text||parts[b.index];audit[i].reused=resolved.reused;
