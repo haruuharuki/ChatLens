@@ -26,7 +26,7 @@ function layoutGeometry(ctx,w,h){
  }
  const textX=best?Math.max(1,best.x-Math.max(5,Math.round(w*.006))):0;
  if(!textX)return {textX:0,avatarSize:0,unit:0,score:0,fallback:true};
- const bands=[],ink=new Uint32Array(h);let start=-1,last=-1;
+ const bands=[];let start=-1,last=-1;
  for(let y=0;y<h;y++){
   let n=0;for(let x=0;x<textX;x++)if(ink(x,y))n++;
   if(n>=textX*.12){if(start<0)start=y;last=y;}
@@ -291,7 +291,7 @@ function buildVisualBlocks(height,u,avatars,replies,bands,ink=[]){
 }
 function visualBlockPreview(section,strip,geometry,avatars,replies){
  const {textX:x,unit:u}=geometry,h=strip.height,w=strip.width;if(!x||!u)return [];
- const ctx=strip.getContext('2d'),d=ctx.getImageData(x,0,w-x,h).data,bands=[];let start=-1,last=-1;
+ const ctx=strip.getContext('2d'),d=ctx.getImageData(x,0,w-x,h).data,bands=[],ink=new Uint32Array(h);let start=-1,last=-1;
  for(let y=0;y<=h;y++){let n=0;if(y<h)for(let j=0;j<w-x;j++){const k=(y*(w-x)+j)*4;if(Math.max(d[k],d[k+1],d[k+2])>105)n++;}
  if(y<h)ink[y]=n;if(n>=3){if(start<0)start=y;last=y;}if(start>=0&&(y-last>Math.max(2,u*.06)||y===h)){bands.push([start,last+1]);start=-1;}}
  const blocks=buildVisualBlocks(h,u,avatars,replies,bands,ink);
