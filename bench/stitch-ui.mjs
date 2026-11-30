@@ -6,30 +6,34 @@ let running=false;
 const stripEvidence=new WeakMap();
 // Estimate the text edge from repeated bright avatar bands and aligned text ink.
 function layoutGeometry(ctx,w,h){
- const limit=Math.round(w*.20),d=ctx.getImageData(0,0,limit,h).data;
- const starts=new Uint32Array(limit),hist=new Uint32Array(limit);
+ const limit=Math.round(w*.24),d=ctx.getImageData(0,0,limit,h).data;
+ const ink=(x,y)=>Math.max(d[(y*limit+x)*4],d[(y*limit+x)*4+1],d[(y*limit+x)*4+2])>105;
+ const starts=new Uint32Array(limit),occupancy=new Uint32Array(limit);
  for(let y=0;y<h;y++){
   let run=0;
-  for(let j=0;j<limit;j++){
-   const k=(y*limit+j)*4,bright=Math.max(d[k],d[k+1],d[k+2])>105;
-   if(bright){hist[j]++;if(run>=Math.max(4,w*.004))starts[j]++;run=0;}else run++;
+  for(let x=0;x<limit;x++){
+   if(ink(x,y)){occupancy[x]++;if(run>=Math.max(4,w*.004))starts[x]++;run=0;}else run++;
   }
  }
- let best=0,score=0;
- for(let j=Math.round(w*.045);j<Math.round(w*.15);j++){
-  let n=0;for(let k=0;k<4;k++)n+=starts[j+k];
-  if(n>score){score=n;best=j;}
+ // Locate the gutter between the avatar column and the repeated text edge.
+ let best=null;
+ for(let x=Math.round(w*.065);x<Math.round(w*.20);x++){
+  let score=0;for(let k=0;k<5;k++)score+=starts[x+k];
+  let gutter=0;const g=Math.max(5,Math.round(w*.009));
+  for(let k=1;k<=g;k++)gutter+=occupancy[x-k];
+  if(gutter/g>h*.035||score<Math.max(8,h*.012))continue;
+  if(!best||score>best.score)best={x,score};
  }
- const fallback=Math.round(w*.075);
- const textX=score>=Math.max(8,h*.012)?Math.max(1,best-4):fallback;
+ const textX=best?Math.max(1,best.x-Math.max(5,Math.round(w*.006))):0;
+ if(!textX)return {textX:0,avatarSize:0,unit:0,score:0,fallback:true};
  const bands=[];let start=-1,last=-1;
  for(let y=0;y<h;y++){
-  let n=0;for(let j=0;j<Math.floor(textX*.82);j++){const k=(y*limit+j)*4;if(Math.max(d[k],d[k+1],d[k+2])>85)n++;}
+  let n=0;for(let x=0;x<textX;x++)if(ink(x,y))n++;
   if(n>=textX*.12){if(start<0)start=y;last=y;}
-  if(start>=0&&(y-last>5||y===h-1)){const z=last-start+1;if(z>=textX*.35&&z<=textX*1.3)bands.push(z);start=-1;}
+  if(start>=0&&(y-last>5||y===h-1)){const z=last-start+1;if(z>=textX*.30&&z<=textX*.95)bands.push(z);start=-1;}
  }
- bands.sort((a,b)=>a-b);const avatarSize=bands.length?bands[Math.floor(bands.length/2)]:textX*.9;
- return {textX,avatarSize,unit:Math.max(1,Math.round(avatarSize/ .94)),score,fallback:score<Math.max(8,h*.012)};
+ bands.sort((a,b)=>a-b);const avatarSize=bands.length?bands[Math.floor(bands.length/2)]:Math.round(textX*.65);
+ return {textX,avatarSize,unit:Math.max(1,Math.round(avatarSize/.94)),score:best.score,fallback:false};
 }
 function miniAvatarBoxes(ctx,x,h,replies){
  const w=Math.round(x*.55),out=[];
@@ -53,7 +57,7 @@ function avatarRows(ctx,w,h,x,u=x){
   if(n>=x*.12){if(start<0)start=y;last=y;}
   if(start>=0&&(y-last>5||y===h-1)){
    const height=last-start+1;
-   if(height>=u*.43&&height<=u*1.15&&last<h-4){
+   if(height>=u*.55&&height<=u*1.35&&last<h-4){
     let key=[];for(let a=0;a<6;a++)for(let b=0;b<6;b++){
      const yy=Math.min(last,Math.round(start+(a+.5)*height/6)),xx=Math.floor((b+.5)*x*.82/6),k=(yy*x+xx)*4;
      key.push(...[d[k],d[k+1],d[k+2]].map(v=>v/255));
@@ -200,7 +204,7 @@ async function decode(file){
   raw=document.createElement('canvas');const scale=Math.min(1,1500/img.naturalWidth,3600/img.naturalHeight);
   raw.width=Math.round(img.naturalWidth*scale);raw.height=Math.round(img.naturalHeight*scale);
   const ctx=raw.getContext('2d',{willReadFrequently:true});ctx.drawImage(img,0,0,raw.width,raw.height);
-  const c=conversationCrop(ctx.getImageData(0,0,raw.width,raw.height).data,raw.width,raw.height);
+  const detected=conversationCrop(ctx.getImageData(0,0,raw.width,raw.height).data,raw.width,raw.height); const c={...detected,x:0,width:raw.width};
   const canvas=document.createElement('canvas');canvas.width=c.width;canvas.height=c.height;
   const dst=canvas.getContext('2d',{willReadFrequently:true});dst.drawImage(raw,c.x,c.y,c.width,c.height,0,0,c.width,c.height);
   return {canvas,cropped:c.cropped,evidence:viewportEvidence(dst.getImageData(0,0,c.width,c.height).data,c.width,c.height)};
@@ -210,7 +214,7 @@ async function decode(file){
 function safeCut(a,b,shift,start){
  const w=a.width, overlap=Math.min(a.height-shift,b.height);
  if(w!==b.width||overlap<24)return null;
- const x=Math.floor(w*.12), width=Math.floor(w*.78);
+ const x=Math.max(layoutGeometry(a.getContext('2d'),w,a.height).textX,layoutGeometry(b.getContext('2d'),w,b.height).textX), width=Math.max(1,Math.floor(w*.90)-x);
  const read=(c,y)=>c.getContext('2d').getImageData(x,y,width,overlap).data;
  const aa=read(a,shift),bb=read(b,0);
  const quiet=(d,y)=>{let n=0;for(let i=y*width*4;i<(y+1)*width*4;i+=4){if(Math.max(d[i],d[i+1],d[i+2])>75)n++;}return n<=1;};
@@ -226,16 +230,16 @@ function show(c,start,end,label){
  const height=end-start;if(height<=0)return;
  const section=document.createElement('section'),p=document.createElement('p');
  const ctx=c.getContext('2d'),geometry=layoutGeometry(ctx,c.width,c.height),x=geometry.textX,u=geometry.unit;
- const avatars=avatarRows(ctx,c.width,c.height,x,u).filter(a=>a.y>=start&&a.y<end).map(a=>({...a,y:a.y-start,end:a.end-start}));
- const replies=replyAnchors(ctx,x,c.height,u).filter(a=>a.y>=start&&a.y<end).map(a=>({y:a.y-start,end:a.end-start}));
+ const avatars=(x?avatarRows(ctx,c.width,c.height,x,u):[]).filter(a=>a.y>=start&&a.y<end).map(a=>({...a,y:a.y-start,end:a.end-start}));
+ const replies=(x?replyAnchors(ctx,x,c.height,u):[]).filter(a=>a.y>=start&&a.y<end).map(a=>({y:a.y-start,end:a.end-start}));
  stripEvidence.set(section,{avatars,replies,geometry});p.textContent=label;section.append(p);
  // Encode each retained strip independently; release the full-size canvas.
  const strip=document.createElement('canvas');strip.width=c.width;strip.height=height;strip.getContext('2d').drawImage(c,0,start,c.width,height,0,0,c.width,height);
- const img=document.createElement('img');img.style.cssText='display:block;width:100%;height:auto';img.alt=label;img.src=strip.toDataURL('image/png');section.append(img);$('preview').append(section);strip.width=1;strip.height=1;
+ const img=document.createElement('img');img.style.cssText='display:block;width:100%;height:auto';img.alt=label;img.src=strip.toDataURL('image/png');section.append(img); const debug=document.createElement('details'),summary=document.createElement('summary');summary.textContent='Geometry before OCR · '+JSON.stringify(geometry);debug.append(summary);const overlay=document.createElement('canvas');overlay.width=c.width;overlay.height=height;const dc=overlay.getContext('2d');dc.drawImage(strip,0,0);if(x){dc.fillStyle='rgba(255,70,70,.16)';dc.fillRect(0,0,x,height);dc.strokeStyle='#22ff88';dc.lineWidth=3;dc.beginPath();dc.moveTo(x,0);dc.lineTo(x,height);dc.stroke();dc.strokeStyle='#ffb020';for(const a of avatars)dc.strokeRect(1,a.y,x-2,Math.min(height,a.end)-a.y);dc.strokeStyle='#55aaff';for(const a of replies)dc.strokeRect(1,a.y,x-2,Math.min(height,a.end)-a.y);for(const b of [...reactionBoxes(strip.getContext('2d'),x,height,c.width,u),...miniAvatarBoxes(strip.getContext('2d'),x,height,replies)]){dc.strokeStyle='#ff5577';dc.strokeRect(x+b.x,b.y,b.width,b.end-b.y);}}const di=document.createElement('img');di.alt='Geometry overlay';di.style.cssText='display:block;width:100%;height:auto';di.src=overlay.toDataURL('image/png');debug.append(di);section.append(debug);overlay.width=overlay.height=1;$('preview').append(section);strip.width=1;strip.height=1;
 }
 $('run').onclick=async()=>{
  const files=Array.from($('files').files);if(files.length<1||files.length>20){$('status').textContent='เลือก 1–20 ภาพ';return;}
- $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F2.15 Geometry and transcript preview'];
+ $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F2.18 Full-width geometry preview'];
  try{
   for(let i=0;i<files.length;i++){
    const next=await decode(files[i]);report.push('ภาพ '+(i+1)+': '+next.canvas.width+'×'+next.canvas.height+' crop='+next.cropped);
@@ -269,11 +273,11 @@ $('ocr').onclick=async()=>{
    const c=document.createElement('canvas');c.width=img.naturalWidth;c.height=img.naturalHeight;
    const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(img,0,0);
    const evidence=stripEvidence.get(strips[i]),geometry=evidence?.geometry||layoutGeometry(ctx,c.width,c.height),x=geometry.textX,u=geometry.unit,h=c.height;
-   const local=avatarRows(ctx,c.width,h,x,u);
+   const local=x?avatarRows(ctx,c.width,h,x,u):[];
    const avatars=local.map(a=>{const matches=(evidence?.avatars||[]).filter(b=>Math.abs(a.y-b.y)<x*.18);return matches.length===1?matches[0]:a;});
-   const replies=evidence?.replies||replyAnchors(ctx,x,h,u);
-   const reactions=reactionBoxes(ctx,x,h,c.width,u),miniAvatars=miniAvatarBoxes(ctx,x,h,replies);
-   const visual=ctx.getImageData(0,0,x,h).data;
+   const replies=evidence?.replies||(x?replyAnchors(ctx,x,h,u):[]);
+   const reactions=x?reactionBoxes(ctx,x,h,c.width,u):[],miniAvatars=x?miniAvatarBoxes(ctx,x,h,replies):[];
+   const visual=x?ctx.getImageData(0,0,x,h).data:[];
    const bands=[];let start=-1;
    for(let y=0;y<=h;y++){let count=0;if(y<h)for(let j=0;j<x;j++){const k=(y*x+j)*4;if(Math.max(visual[k],visual[k+1],visual[k+2])>85)count++;}
     if(count>=3&&start<0)start=y;
@@ -283,7 +287,7 @@ $('ocr').onclick=async()=>{
    textCanvas.getContext('2d').drawImage(c,x,0,c.width-x,h,0,0,c.width-x,h);
    const maskCtx=textCanvas.getContext('2d');maskCtx.fillStyle='rgb(26,26,30)';
    for(const b of [...reactions,...miniAvatars])maskCtx.fillRect(b.x,b.y,b.width,b.end-b.y);
-   const preview=document.createElement('details'),label=document.createElement('summary'),masked=document.createElement('img');label.textContent='Mask preview · textX '+x+' · avatar '+geometry.avatarSize+' · '+(reactions.length+miniAvatars.length)+' ignore zones';masked.style.cssText='display:block;width:100%;height:auto';masked.src=textCanvas.toDataURL('image/png');preview.append(label,masked);strips[i].querySelector('details')?.remove();strips[i].append(preview);
+   const preview=document.createElement('details'),label=document.createElement('summary'),masked=document.createElement('img');label.textContent='Mask preview · textX '+x+' · avatar '+geometry.avatarSize+' · '+(reactions.length+miniAvatars.length)+' ignore zones';masked.style.cssText='display:block;width:100%;height:auto';masked.src=textCanvas.toDataURL('image/png');preview.append(label,masked);strips[i].querySelector('details.mask-preview')?.remove();preview.className='mask-preview';strips[i].append(preview);
    let result;try{result=await worker.recognize(textCanvas,{}, {blocks:true,text:true});}finally{c.width=c.height=textCanvas.width=textCanvas.height=1;}
    const structured=structuredLines(result.data,avatars,registry,x,replies);
    // Reaction pixels are excluded before OCR; do not discard any recognized text by pattern.
