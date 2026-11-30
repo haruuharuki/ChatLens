@@ -52,8 +52,9 @@ function miniAvatarBoxes(ctx,x,h,replies){
 function avatarRows(ctx,w,h,x,u=x){
  const d=ctx.getImageData(0,0,x,h).data, rows=[];
  let start=-1,last=-1;
+ const bg=[0,1,2].map(c=>{const hist=new Uint32Array(256);for(let y=0;y<h;y+=3)for(let j=0;j<x;j+=3)hist[d[(y*x+j)*4+c]]++;return hist.indexOf(Math.max(...hist));});
  for(let y=0;y<h;y++){
-  let n=0;for(let j=0;j<Math.floor(x*.82);j++){const k=(y*x+j)*4;if(Math.max(d[k],d[k+1],d[k+2])>85)n++;}
+  let n=0;for(let j=0;j<Math.floor(x*.82);j++){const k=(y*x+j)*4;const delta=Math.max(...bg.map((v,c)=>Math.abs(d[k+c]-v)));const connector=Math.abs(d[k]-71)<=5&&Math.abs(d[k+1]-72)<=5&&Math.abs(d[k+2]-81)<=5;if(delta>18&&!connector)n++;}
   if(n>=x*.12){if(start<0)start=y;last=y;}
   if(start>=0&&(y-last>5||y===h-1)){
    const height=last-start+1;
@@ -123,17 +124,17 @@ function reactionBoxes(ctx,x,h,w,u=x){
 function mergeFinal(registry,batches){
  const audit=[];
  for(const g of registry){
-  if(g.samples.length!==1)continue;
+  if(g.merged||!g.votes.size)continue;
   const name=[...g.votes.keys()][0];if(!name)continue;
-  const ranked=registry.filter(q=>q!==g&&!q.merged&&q.samples.length>=2).map(q=>({q,d:Math.max(...q.samples.map(k=>distance(k,g.samples[0])))})).sort((a,b)=>a.d-b.d);
-  const best=ranked[0],second=ranked[1];if(!best||best.d>.16)continue;
+  const ranked=registry.filter(q=>q!==g&&!q.merged&&q.id<g.id&&q.votes.size>0).map(q=>({q,d:Math.min(...q.samples.flatMap(k=>g.samples.map(j=>distance(k,j))))})).sort((a,b)=>a.d-b.d);
+  const best=ranked[0],second=ranked[1];if(!best||best.d>.09)continue;
   const votes=[...best.q.votes].sort((a,b)=>b[1].count-a[1].count||b[1].sum-a[1].sum);
-  const same=votes[0]&&votes[0][1].count>=2&&nearName(votes[0][0],name);
+  const same=votes[0]&&[...g.votes.keys()].every(n=>nearName(votes[0][0],n));
   const margin=!second||second.d-best.d>=.035;
   audit.push({from:g.id,to:best.q.id,d:best.d,margin:second?second.d-best.d:null,nameMatch:!!same,accepted:!!(same&&margin)});
   if(!same||!margin)continue;
   for(const b of batches)for(const r of b.rows)if(r.group===g)r.group=best.q;
-  g.merged=true;
+  for(const [n,v] of g.votes){const old=best.q.votes.get(n)||{count:0,sum:0};best.q.votes.set(n,{count:old.count+v.count,sum:old.sum+v.sum});}best.q.samples.push(...g.samples);g.merged=true;
  }
  return audit;
 }
@@ -159,9 +160,9 @@ function structuredLines(data,avatars,registry,x,replies=[]){
   const a=candidates[0],match=m||rough;
   if(!match)continue;
   used.add(a);headers++;
-  const name=match[1].trim(),group=a.group,confidence=Number(l.confidence)||0;
+  const rawName=match[1].trim(),name=rawName.replace(/\s+(?:APP|BOT|MEOW|DAV)$/i,'').trim(),group=a.group,confidence=Number(l.confidence)||0;
   if(name){const vote=group.votes.get(name)||{count:0,sum:0};vote.count++;vote.sum+=confidence;group.votes.set(name,vote);}
-  Object.assign(row,{kind:'header',username:name,timestamp:match[2],group,key:a.key,name,suffix:match[2],distance:a.distance,confidence,anchor:{avatarY:a.y,headerY:row.y,avatarEnd:a.end}});
+  Object.assign(row,{kind:'header',username:name,rawName,badge:rawName===name?null:rawName.slice(name.length).trim(),timestamp:match[2],group,key:a.key,name,suffix:match[2],distance:a.distance,confidence,anchor:{avatarY:a.y,headerY:row.y,avatarEnd:a.end}});
  }
  // Visual reply evidence takes precedence over text heuristics.
  for(const a of replies){const head=rows.find(r=>r.kind==='header'&&r.y>=a.end-x*.15&&r.y<=a.end+x*.65);if(!head)continue;for(const r of rows){if(r.kind==='body'&&r.y>=a.y-x*.22&&r.y<head.y)r.kind='reply-visual';}}
@@ -222,8 +223,8 @@ function resolveRows(rows){
   if(!row.group){if(row.kind==='header-unverified'||row.kind==='header-candidate'){const m=row.text.match(/^(.*?)\s+(\d[\d/]{5,}(?:\s*BE)?[,]?\s*\d{1,2}:\d{2}.*)$/);if(m)return '[เวลาไม่ยืนยัน: '+m[2]+'] '+m[1];}return row.text;}
   const votes=[...row.group.votes.entries()].sort((a,b)=>b[1].count-a[1].count||b[1].sum-a[1].sum);
   const top=votes[0],next=votes[1];
-  if(!top||top[1].count<2||top[1].sum/top[1].count<65||(next&&next[1].count>=2&&(!nearName(top[0],next[0])||top[1].count<=next[1].count))||top[0]===row.name||(!nearName(top[0],row.name)&&row.group.samples.some(k=>distance(k,row.key)>.025)))return '['+normalizeTimestamp(row.suffix)+'] [S'+row.group.id+'] '+row.name;
-  reused++;return '['+normalizeTimestamp(row.suffix)+'] [S'+row.group.id+'] '+top[0];
+  if(!top||top[1].count<2||top[1].sum/top[1].count<65||(next&&next[1].count>=2&&(!nearName(top[0],next[0])||top[1].count<=next[1].count))||top[0]===row.name||(!nearName(top[0],row.name)&&row.group.samples.some(k=>distance(k,row.key)>.025)))return '['+(row.dateUncertain?'เวลาไม่ยืนยัน: '+row.suffix:normalizeTimestamp(row.suffix))+'] [S'+row.group.id+'] '+row.name;
+  reused++;return '['+(row.dateUncertain?'เวลาไม่ยืนยัน: '+row.suffix:normalizeTimestamp(row.suffix))+'] [S'+row.group.id+'] '+top[0];
  }).join('\n');
  return {text,reused};
 }
@@ -259,8 +260,8 @@ function safeCut(a,b,shift,start){
 }
 // F3.2: independent visual candidate segmentation, no OCR dependency.
 function buildVisualBlocks(height,u,avatars,replies,bands,ink=[]){
- const anchors=avatars.filter(a=>a.y>=0&&a.y<height&&a.end>a.y).sort((a,b)=>a.y-b.y);
- const candidates=anchors.map(a=>bands.find(b=>b[0]>=a.y-u*.15&&b[0]<=a.y+u*.35));
+ const anchors=avatars.filter(a=>a.y>=0&&a.y<height&&Math.min(height,a.end)-a.y>=u*.55).sort((a,b)=>a.y-b.y);
+ const candidates=anchors.map(a=>bands.find(b=>b[0]>=a.y-u*.35&&b[0]<=a.y+u*.35));
  const sizes=candidates.filter(Boolean).map(b=>b[1]-b[0]).filter(n=>n>=u*.15&&n<=u*.60).sort((a,b)=>a-b);
  const typical=sizes.length>=3?sizes[Math.floor(sizes.length/2)]:u*.43;
  const blocks=[];let prevEnd=0;
@@ -306,7 +307,7 @@ function show(c,start,end,label){
  const height=end-start;if(height<=0)return;
  const section=document.createElement('section'),p=document.createElement('p');
  const ctx=c.getContext('2d'),geometry=layoutGeometry(ctx,c.width,c.height),x=geometry.textX,u=geometry.unit;
- const avatars=(x?avatarRows(ctx,c.width,c.height,x,u):[]).filter(a=>a.y>=start&&a.y<end).map(a=>({...a,y:a.y-start,end:a.end-start}));
+ const avatars=(x?avatarRows(ctx,c.width,c.height,x,u):[]).filter(a=>a.end>start&&a.y<end&&Math.min(a.end,end)-Math.max(a.y,start)>=u*.55).map(a=>({...a,y:Math.max(0,a.y-start),end:Math.min(end,a.end)-start,partial:a.y<start||a.end>=end}));
  const replies=(x?replyAnchors(ctx,x,c.height,u):[]).filter(a=>a.y>=start&&a.y<end).map(a=>({y:a.y-start,end:a.end-start}));
  stripEvidence.set(section,{avatars,replies,geometry});p.textContent=label;section.append(p);
  // Encode each retained strip independently; release the full-size canvas.
@@ -315,7 +316,7 @@ function show(c,start,end,label){
 }
 $('run').onclick=async()=>{
  const files=Array.from($('files').files);if(files.length<1||files.length>20){$('status').textContent='เลือก 1–20 ภาพ';return;}
- $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F3.2.3 Retained avatar evidence + conservative identity'];
+ $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F3.3 experimental contrast + seam + identity + header'];
  try{
   for(let i=0;i<files.length;i++){
    const next=await decode(files[i]);report.push('ภาพ '+(i+1)+': '+next.canvas.width+'×'+next.canvas.height+' crop='+next.cropped);
@@ -351,7 +352,7 @@ $('ocr').onclick=async()=>{
    const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(img,0,0);
    const evidence=stripEvidence.get(strips[i]),geometry=evidence?.geometry||layoutGeometry(ctx,c.width,c.height),x=geometry.textX,u=geometry.unit,h=c.height;
    const local=x?avatarRows(ctx,c.width,h,x,u):[];
-   const retained=(evidence?.avatars||[]).filter(a=>a.y>=0&&a.end<h&&a.end-a.y>=u*.55);
+   const retained=(evidence?.avatars||[]).filter(a=>a.y>=0&&a.end<=h&&a.end-a.y>=u*.55);
    const avatars=[...retained,...local.filter(a=>!retained.some(b=>Math.abs(a.y-b.y)<u*.25))].sort((a,b)=>a.y-b.y);
    const replies=evidence?.replies||(x?replyAnchors(ctx,x,h,u):[]);
    const reactions=x?reactionBoxes(ctx,x,h,c.width,u):[],miniAvatars=x?miniAvatarBoxes(ctx,x,h,replies):[];
@@ -382,11 +383,14 @@ $('ocr').onclick=async()=>{
    $('output').value=parts.join('\n');
   }
   $('raw-output').value=parts.join('\n');
-  const merges=[]; // F3.0: no OCR-driven identity merges
+  const merges=mergeFinal(registry,batches);
+  const dates=batches.flatMap(b=>b.rows).filter(r=>r.group).map(r=>normalizeTimestamp(r.suffix)).filter(t=>/^\d{4}-\d{2}-\d{2} /.test(t));
+  const counts=new Map();for(const t of dates){const d=t.slice(0,10);counts.set(d,(counts.get(d)||0)+1);}const dominant=[...counts].sort((a,b)=>b[1]-a[1])[0];
+  if(dominant&&dominant[1]>=4&&dominant[1]/dates.length>=.8)for(const b of batches)for(const r of b.rows){if(!r.group)continue;const t=normalizeTimestamp(r.suffix);if(/^\d{4}-\d{2}-\d{2} /.test(t)&&t.slice(0,10)!==dominant[0])r.dateUncertain=true;}
   for(let i=0;i<batches.length;i++){
    const b=batches[i],resolved=resolveRows(b.rows.map((r,j,arr)=>r.kind==='reply-visual'?{...r,text:(arr[j-1]?.kind==='reply-visual'?'  ':'> Reply: ')+r.text}:r));
    parts[b.index]=resolved.text||parts[b.index];audit[i].reused=resolved.reused;
-   audit[i].structure=b.rows.map((r,index)=>({index,kind:r.kind||'unknown',y:r.y,x:r.x,username:r.username,timestamp:r.timestamp})).filter(r=>r.kind!=='body');
+   audit[i].structure=b.rows.map((r,index)=>({index,kind:r.kind||'unknown',y:r.y,x:r.x,username:r.username,rawName:r.rawName,badge:r.badge,dateUncertain:r.dateUncertain,timestamp:r.timestamp})).filter(r=>r.kind!=='body');
    audit[i].groups=b.rows.filter(r=>r.group).map(r=>({id:r.group.id,distance:r.distance,confidence:r.confidence,anchor:r.anchor,near:r.near}));
   }
   $('output').value=parts.join('\n');
