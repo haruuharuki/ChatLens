@@ -57,7 +57,7 @@ function avatarRows(ctx,w,h,x,u=x){
   if(n>=x*.12){if(start<0)start=y;last=y;}
   if(start>=0&&(y-last>5||y===h-1)){
    const height=last-start+1;
-   if(height>=u*.55&&height<=u*1.35&&last<h-4){
+   if(height>=u*.55&&height<=u*1.35&&(last<h-4||height>=u*.85)){
     let key=[];for(let a=0;a<12;a++)for(let b=0;b<12;b++){
      const yy=Math.min(last,Math.round(start+(a+.5)*height/12)),xx=Math.floor((b+.5)*x*.82/12);let rgb=[0,0,0],n=0;for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){const k=(Math.max(start,Math.min(last,yy+dy))*x+Math.max(0,Math.min(x-1,xx+dx)))*4;for(let c=0;c<3;c++)rgb[c]+=d[k+c];n++;}key.push(...rgb.map(v=>v/(255*n)));
     }rows.push({y:start,end:last,key});
@@ -259,7 +259,7 @@ function safeCut(a,b,shift,start){
 }
 // F3.2: independent visual candidate segmentation, no OCR dependency.
 function buildVisualBlocks(height,u,avatars,replies,bands,ink=[]){
- const anchors=avatars.filter(a=>a.y>=0&&a.y<height&&!(a.y<u*.25&&a.end-a.y<u*.75)).sort((a,b)=>a.y-b.y);
+ const anchors=avatars.filter(a=>a.y>=0&&a.y<height&&a.end>a.y).sort((a,b)=>a.y-b.y);
  const candidates=anchors.map(a=>bands.find(b=>b[0]>=a.y-u*.15&&b[0]<=a.y+u*.35));
  const sizes=candidates.filter(Boolean).map(b=>b[1]-b[0]).filter(n=>n>=u*.15&&n<=u*.60).sort((a,b)=>a-b);
  const typical=sizes.length>=3?sizes[Math.floor(sizes.length/2)]:u*.43;
@@ -315,7 +315,7 @@ function show(c,start,end,label){
 }
 $('run').onclick=async()=>{
  const files=Array.from($('files').files);if(files.length<1||files.length>20){$('status').textContent='เลือก 1–20 ภาพ';return;}
- $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F3.2.2 Header boundary + reply ownership (OCR unchanged)'];
+ $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F3.2.3 Retained avatar evidence + conservative identity'];
  try{
   for(let i=0;i<files.length;i++){
    const next=await decode(files[i]);report.push('ภาพ '+(i+1)+': '+next.canvas.width+'×'+next.canvas.height+' crop='+next.cropped);
@@ -351,7 +351,8 @@ $('ocr').onclick=async()=>{
    const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(img,0,0);
    const evidence=stripEvidence.get(strips[i]),geometry=evidence?.geometry||layoutGeometry(ctx,c.width,c.height),x=geometry.textX,u=geometry.unit,h=c.height;
    const local=x?avatarRows(ctx,c.width,h,x,u):[];
-   const avatars=local.map(a=>{const matches=(evidence?.avatars||[]).filter(b=>Math.abs(a.y-b.y)<x*.18);return matches.length===1?matches[0]:a;});
+   const retained=(evidence?.avatars||[]).filter(a=>a.y>=0&&a.end<h&&a.end-a.y>=u*.55);
+   const avatars=[...retained,...local.filter(a=>!retained.some(b=>Math.abs(a.y-b.y)<u*.25))].sort((a,b)=>a.y-b.y);
    const replies=evidence?.replies||(x?replyAnchors(ctx,x,h,u):[]);
    const reactions=x?reactionBoxes(ctx,x,h,c.width,u):[],miniAvatars=x?miniAvatarBoxes(ctx,x,h,replies):[];
    const visual=x?ctx.getImageData(0,0,x,h).data:[];
@@ -373,7 +374,7 @@ $('ocr').onclick=async()=>{
     try{headerRetries=await retryHeaders(worker,textCanvas,structured,x,u);}catch(e){headerRetries.push({error:String(e)});}
    }finally{c.width=c.height=textCanvas.width=textCanvas.height=1;}
    // Reaction pixels are excluded before OCR; do not discard any recognized text by pattern.
-   audit.push({strip:i+1,textX:x,geometry,height:h,visualBands:bands,replyAnchors:replies,reactionBoxes:reactions,miniAvatarBoxes:miniAvatars,visualSpeakers:avatars.map(a=>({id:a.group.id,y:a.y,end:a.end})),messageBlocks:messageBlocks(structured.rows,avatars),headerRetries,avatarCandidates:avatars.length,headers:structured.headers,reused:0,registrySize:registry.length,chars:structured.rows.map(r=>r.text).join('\n').length});
+   audit.push({strip:i+1,textX:x,geometry,height:h,visualBands:bands,replyAnchors:replies,reactionBoxes:reactions,miniAvatarBoxes:miniAvatars,visualSpeakers:avatars.map(a=>({id:a.group.id,y:a.y,end:a.end,distance:a.distance,source:retained.includes(a)?'retained':'local'})),visualBlocks:evidence?.visualBlocks||[],messageBlocks:messageBlocks(structured.rows,avatars),headerRetries,avatarCandidates:avatars.length,headers:structured.headers,reused:0,registrySize:registry.length,chars:structured.rows.map(r=>r.text).join('\n').length});
    $('status').textContent=$('status').textContent.split('\nOCR audit:')[0]+'\nOCR audit: '+JSON.stringify(audit);
    const raw=structured.rows.map(r=>r.text).join('\n');
    if(i&&strips[i-1].textContent.includes('รอยต่อไม่ปลอดภัย'))parts.push('[รอยต่อไม่ยืนยัน — อาจมีข้อความซ้ำ]');
