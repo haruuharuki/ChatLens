@@ -565,10 +565,58 @@ function safeWrap(a,b,context){
    !/[.!?…:;。！？]$/u.test(a.text)&&!/^(?:[-*•>|@/#]|\d+[.)]\s)/u.test(b.text)&&
    /[\u0E01-\u0E5B]$/u.test(a.text)&&/^[\u0E01-\u0E5B]/u.test(b.text);
 }
+// Clean-view-only overlap recovery; the raw and structured rows remain intact.
+// Only remove a duplicate suffix when geometry, speaker, clock and complete body agree.
+function boundaryDedup(batches){
+ const view=batches.map(b=>({...b,rows:[...b.rows]})),audit=[];
+ const norm=t=>String(t||'').normalize('NFC').replace(/\s+/gu,'');
+ const body=r=>r.kind==='body';
+ const informative=t=>t.length>=8&&new Set(t).size>=4&&/\p{L}/u.test(t);
+ const clock=r=>{
+  const raw=String(r.suffix||'').trim();
+  const full=validTimestamp(raw)?normalizeTimestamp(raw):null;
+  const m=raw.match(/^(\d{1,2}\/\d{1,2}\/\d{2,4})(?:\s*BE)?[,]?\s*(\d{1,2}:\d{2})/i);
+  return {full,core:m?m[1]+' '+m[2]:null};
+ };
+ for(let i=1;i<view.length;i++){
+  const a=view[i-1],b=view[i],p=b.context?.incoming;
+  if(b.safeFromPrevious||!p?.ok||p.relativeSupport<8||!Number.isFinite(p.shift))continue;
+  if(!p.pixel||p.pixel.samples<80||p.pixel.bands<2||Math.max(p.pixel.agreement||0,p.pixel.edges?.agreement||0)<.50)continue;
+  const u=Math.min(a.context.unit,b.context.unit),delta=p.shift+(b.context.originStart||0)-(a.context.originStart||0);
+  const heads=rows=>rows.map((r,j)=>({r,j})).filter(q=>q.r.group&&q.r.kind==='header');
+  const ah=heads(a.rows),bh=heads(b.rows);
+  const span=(rows,j)=>{let end=j+1;while(end<rows.length&&!cleanHeader(rows[end])&&rows[end].kind!=='reply-visual')end++;return rows.slice(j,end);};
+  const removeA=new Set(),removeB=new Set();
+  const q=ah.at(-1),v=bh[0];
+  if(q&&v&&q.r.group.id===v.r.group.id&&q.r.y>=delta-u*.15&&Math.abs(q.r.y-delta-v.r.y)<=u*.16){
+   const old=span(a.rows,q.j),fresh=span(b.rows,v.j),ca=clock(q.r),cb=clock(v.r);
+   const sameClock=ca.full&&cb.full?ca.full===cb.full:!!(ca.core&&ca.core===cb.core);
+   const x=norm(old.slice(1).map(r=>r.text).join('')),y=norm(fresh.slice(1).map(r=>r.text).join(''));
+   if(old.length>=2&&fresh.length>=2&&q.j+old.length===a.rows.length&&old.slice(1).every(body)&&fresh.slice(1).every(body)&&
+      !old.some(r=>/Forwarded|\(edited\)/i.test(r.text))&&a.rows[q.j-1]?.kind!=='reply-visual'&&b.rows[v.j-1]?.kind!=='reply-visual'&&
+      sameClock&&informative(x)&&y===x&&!(v.r.dateUncertain&&!q.r.dateUncertain)){
+    old.forEach(r=>removeA.add(r));
+    audit.push({from:i,to:i+1,speaker:q.r.group.id,y:q.r.y,matchedY:v.r.y,rule:'same-position-speaker-clock-body'});
+   }
+  }
+  // An unmatched or garbled fragment is not safe to erase. Require every
+  // leading line to match at its physical position, within a single preceding block.
+  const lead=b.rows.slice(0,bh[0]?.j??0);
+  if(lead.length&&lead.every(body)){
+   const matches=lead.map(r=>a.rows.filter(t=>body(t)&&!removeA.has(t)&&Math.abs(t.y-delta-r.y)<=u*.12&&norm(t.text)===norm(r.text)&&informative(norm(r.text))));
+   const owners=matches.map(m=>{const k=a.rows.indexOf(m[0]);return ah.filter(q=>q.j<k).at(-1)?.r;});
+   if(matches.every(m=>m.length===1)&&owners[0]?.group&&owners.every(o=>o===owners[0])&&new Set(matches.map(m=>m[0])).size===lead.length){
+    lead.forEach(r=>removeB.add(r));audit.push({from:i,to:i+1,rows:lead.length,rule:'same-position-leading-lines'});
+   }
+  }
+  a.rows=a.rows.filter(r=>!removeA.has(r));b.rows=b.rows.filter(r=>!removeB.has(r));
+ }
+ return {batches:view,audit};
+}
 function cleanTranscript(batches,groups=[]){
  const stats={messages:0,unverifiedHeaders:0,continuations:0,unowned:0,replies:0,forwarded:0,edited:0,maskedResidue:0,uncertainResidue:0,wraps:0,unsafeSeams:0,uncertainTimes:0,media:0,occlusionWarnings:0};
  const blocks=[];let current=null,pending=[];
- const flush=()=>{if(current){blocks.push(current);current=null;}};
+ const flush=()=>{if(current){if(current.occlusionPending){current.body.push({kind:'uncertain',text:'[ข้อความอาจถูก UI บัง — ตรวจภาพต้นฉบับ]',strip:current.warningStrip,row:{},context:current.warningContext});stats.occlusionWarnings++;}blocks.push(current);current=null;}};
  const orphan=(items,reason)=>{if(items.length){blocks.push({header:null,reply:[],body:items,reason});stats.unowned++;}};
  const create=(r,reply=[])=>({header:r,reply,body:[]});
  for(let i=0;i<batches.length;i++){
@@ -581,7 +629,7 @@ function cleanTranscript(batches,groups=[]){
   let atStart=true,attached=false;
   for(const r of batch.rows){
    if(cleanHeader(r)){
-    flush();current=create(r,pending);pending=[];atStart=false;
+    flush();current=create(r,pending);if(occlusionTouches(r,ctx.occlusion,context.unit)||pending.some(v=>occlusionTouches(v.row,ctx.occlusion,context.unit))){current.occlusionPending=true;current.warningStrip=i;current.warningContext=context;}pending=[];atStart=false;
     stats.messages++;if(!r.group)stats.unverifiedHeaders++;
     continue;
    }
@@ -600,9 +648,10 @@ function cleanTranscript(batches,groups=[]){
    }
    if(!current){current=create(null);current.reason='ไม่ยืนยันผู้พูด (ข้อความต่อเนื่อง)';stats.unowned++;}
    current.body.push(item);
+    if(occlusionTouches(r,ctx.occlusion,context.unit)){current.occlusionPending=true;current.warningStrip=i;current.warningContext=context;}
    if(!attached)atStart=false;
   }
-  if(ctx.occlusion&&current){current.body.push({kind:'uncertain',text:'[ขอบภาพอาจมี UI บัง — ตรวจภาพต้นฉบับ]',strip:i,row:{},context});stats.occlusionWarnings++;}
+  
  }
  flush();orphan(pending,'Reply ไม่ยืนยันเจ้าของ');
  let day=null,lastTime=null;const out=[];stats.sequenceWarnings=0;
@@ -861,7 +910,7 @@ function show(c,start,end,label,incoming=null){
 }
 $('run').onclick=async()=>{
  const files=Array.from($('files').files);if(files.length<1||files.length>20){$('status').textContent='เลือก 1–20 ภาพ';return;}
- $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('structured-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0,incoming=null;const report=['F3.10 sequence + relative time + identity + media + clean output'];
+ $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('structured-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0,incoming=null;const report=['F3.10.4 UI-aware seam + precise occlusion + boundary dedup'];
  try{
   for(let i=0;i<files.length;i++){
    const next=await decode(files[i]);report.push('ภาพ '+(i+1)+': '+next.canvas.width+'×'+next.canvas.height+' crop='+next.cropped);
@@ -872,7 +921,7 @@ $('run').onclick=async()=>{
     const safe=cut!==null;
     report.push(i+'→'+(i+1)+' '+JSON.stringify({...p,pixel,guard:guard.reason,safe,cutOld:safe?p.shift+cut:null,cutNew:cut}));
     show(prev.canvas,start,safe?p.shift+cut:prev.canvas.height,safe?'ภาพ '+i+' · Safe Seam':'ภาพ '+i+' · เก็บพื้นที่ซ้อน (รอยต่อไม่ปลอดภัย)',incoming);
-    incoming={...p,safe,guard:guard.reason};start=safe?cut:0;
+    incoming={...p,safe,guard:guard.reason,pixel};start=safe?cut:0;
     prev.canvas.width=1;prev.canvas.height=1;
    }prev=next;$('status').textContent=report.join('\n');await new Promise(r=>setTimeout(r,0));
   }
@@ -957,9 +1006,10 @@ $('ocr').onclick=async()=>{
    audit[i].groups=b.rows.filter(r=>r.group).map(r=>({id:r.group.id,distance:r.distance,confidence:r.confidence,anchor:r.anchor,near:r.near}));
   }
   $('structured-output').value=parts.join('\n');
-  const clean=cleanTranscript(batches,registry.filter(g=>!g.merged&&!g.partial&&g.votes.size));
+  const dedup=boundaryDedup(batches);
+   const clean=cleanTranscript(dedup.batches,registry.filter(g=>!g.merged&&!g.partial&&g.votes.size));clean.stats.boundaryDedup=dedup.audit.length;
   $('output').value=clean.text||$('structured-output').value;
-  $('status').textContent=$('status').textContent.split('\nOCR audit:')[0]+'\nOCR audit: '+JSON.stringify(audit)+'\nCluster sizes: '+JSON.stringify(registry.filter(g=>!g.merged).map(g=>({id:g.id,samples:g.samples.length,votes:[...g.votes.values()].map(v=>v.count)})))+'\nFinal merges: '+JSON.stringify(merges)+'\nClipped recovery: '+JSON.stringify(clippedRecovery)+'\nLeading recovery: '+JSON.stringify(leadingRecovery)+'\nCluster retries: '+JSON.stringify(clusterRetries)+'\nClean output audit: '+JSON.stringify(clean.stats);
+  $('status').textContent=$('status').textContent.split('\nOCR audit:')[0]+'\nOCR audit: '+JSON.stringify(audit)+'\nCluster sizes: '+JSON.stringify(registry.filter(g=>!g.merged).map(g=>({id:g.id,samples:g.samples.length,votes:[...g.votes.values()].map(v=>v.count)})))+'\nFinal merges: '+JSON.stringify(merges)+'\nClipped recovery: '+JSON.stringify(clippedRecovery)+'\nLeading recovery: '+JSON.stringify(leadingRecovery)+'\nCluster retries: '+JSON.stringify(clusterRetries)+'\nBoundary dedup: '+JSON.stringify(dedup.audit)+'\nClean output audit: '+JSON.stringify(clean.stats);
   $('ocr-status').textContent='อ่านครบ '+strips.length+' ส่วน · Visual-guided OCR · ตรวจชื่อซ้ำแบบระมัดระวัง';
  }catch(e){$('ocr-status').textContent='OCR ไม่สำเร็จ: '+String(e)+' · เก็บผลที่อ่านได้แล้ว';}
  finally{try{if(worker)await worker.terminate();}finally{running=false;$('copy-output').disabled=false;$('ocr').disabled=false;$('run').disabled=false;$('files').disabled=false;}}
