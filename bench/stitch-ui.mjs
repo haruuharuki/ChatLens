@@ -536,6 +536,7 @@ function rowOverlap(r,z){
 // A text-only guess, e.g. a number, is never sufficient evidence for deletion.
 function cleanLine(r,context,stats){
  const text=String(r.resolvedText??r.text??'').trim();
+ if(r.kind==='media'){stats.media++;return {text,row:r,kind:'media'};}
  if(!text)return null;
  const isBody=r.kind==='body'||r.kind==='reaction-candidate';
  if(isBody&&context.reactions.some(z=>rowOverlap(r,z)>=.85)){
@@ -551,7 +552,7 @@ function cleanLine(r,context,stats){
  // Standalone emoji remains content; an unrecognized glyph or numeric line remains visible.
  const uncertain=isBody&&r.kind==='reaction-candidate';
  if(uncertain)stats.uncertainResidue++;
- return {text:uncertain?'[OCR ไม่ยืนยัน: '+text+']':text,row:r,kind:uncertain?'uncertain':r.kind==='reply-visual'?'reply':'body'};
+ return {text:uncertain?'[OCR ไม่ยืนยัน: '+text+']':text.replace(/[ \t]{3,}/g,' '),row:r,kind:uncertain?'uncertain':r.kind==='reply-visual'?'reply':'body'};
 }
 function safeWrap(a,b,context){
  if(!a||!b||a.kind!=='body'||b.kind!=='body'||a.edited||b.edited||a.strip!==b.strip)return false;
@@ -565,7 +566,7 @@ function safeWrap(a,b,context){
    /[\u0E01-\u0E5B]$/u.test(a.text)&&/^[\u0E01-\u0E5B]/u.test(b.text);
 }
 function cleanTranscript(batches,groups=[]){
- const stats={messages:0,unverifiedHeaders:0,continuations:0,unowned:0,replies:0,forwarded:0,edited:0,maskedResidue:0,uncertainResidue:0,wraps:0,unsafeSeams:0,uncertainTimes:0};
+ const stats={messages:0,unverifiedHeaders:0,continuations:0,unowned:0,replies:0,forwarded:0,edited:0,maskedResidue:0,uncertainResidue:0,wraps:0,unsafeSeams:0,uncertainTimes:0,media:0,occlusionWarnings:0};
  const blocks=[];let current=null,pending=[];
  const flush=()=>{if(current){blocks.push(current);current=null;}};
  const orphan=(items,reason)=>{if(items.length){blocks.push({header:null,reply:[],body:items,reason});stats.unowned++;}};
@@ -601,9 +602,10 @@ function cleanTranscript(batches,groups=[]){
    current.body.push(item);
    if(!attached)atStart=false;
   }
+  if(ctx.occlusion&&current){current.body.push({kind:'uncertain',text:'[ขอบภาพอาจมี UI บัง — ตรวจภาพต้นฉบับ]',strip:i,row:{},context});stats.occlusionWarnings++;}
  }
  flush();orphan(pending,'Reply ไม่ยืนยันเจ้าของ');
- let day=null,lastTime=null;const out=[];stats.sequenceWarnings=0;
+ let day=null,lastTime=null;const out=[];stats.sequenceWarnings=0;stats.media=stats.media||0;
  for(const block of blocks){
   if(block.seam){out.push('[รอยต่อไม่ยืนยัน — อาจมีข้อความซ้ำหรือขาดช่วง]');continue;}
   const r=block.header,lines=[];
@@ -728,6 +730,68 @@ function buildVisualBlocks(height,u,avatars,replies,bands,ink=[]){
  if(!blocks.length)blocks.push({start:0,end:height,kind:'continuation',header:null,reply:null});
  return blocks.map(b=>({...b,body:[Math.min(b.end,b.header?.[1]??b.reply?.[1]??b.start),b.end]}));
 }
+// F3.9: conservative left-aligned dense-media candidates inside Body only.
+function mediaZones(ctx,x,w,h,u,blocks,excluded=[]){
+ if(!u||w<=x)return [];
+ const width=w-x,d=ctx.getImageData(x,0,width,h).data,step=2,zones=[];
+ const bg=[0,1,2].map(c=>{const hist=new Uint32Array(256);for(let y=0;y<h;y+=7)for(let j=0;j<width;j+=7)hist[d[(y*width+j)*4+c]]++;return hist.indexOf(Math.max(...hist));});
+ const foreground=(j,y)=>{const k=(y*width+j)*4;return Math.max(Math.abs(d[k]-bg[0]),Math.abs(d[k+1]-bg[1]),Math.abs(d[k+2]-bg[2]))>32;};
+ for(const b of blocks){
+  if(!b.body)continue;
+  let run=null;
+  const flush=()=>{
+   if(!run)return;const z=run;run=null;
+   const height=z.last-z.y+step,ww=z.right-z.x;
+   if(height<u*.52||ww<u*.40||z.x>u*.24||z.n*step*step/Math.max(1,ww*height)<.43)return;
+   const candidate={x:Math.max(0,z.x-step),y:Math.max(b.body[0],z.y-step),width:Math.min(width,z.right+step)-Math.max(0,z.x-step),end:Math.min(b.body[1],z.last+step*2),kind:ww>u*1.65||height>u*1.4?'attachment':'graphic'};
+   if(excluded.some(q=>candidate.y<q.end&&candidate.end>q.y&&candidate.x<q.x+q.width&&candidate.x+candidate.width>q.x))return;
+   zones.push(candidate);
+  };
+  for(let y=Math.max(0,Math.ceil(b.body[0]));y<Math.min(h,b.body[1]);y+=step){
+   let left=width,right=0,n=0,st=-1,best=0;
+   for(let j=0;j<width;j+=step){
+    if(foreground(j,y)){left=Math.min(left,j);right=j+step;n++;if(st<0)st=j;best=Math.max(best,j+step-st);}
+    else st=-1;
+   }
+   // A wide continuous filled run distinguishes graphics from ordinary glyphs.
+   if(best>=u*.34&&left<=u*.24){
+    if(!run||y-run.last>u*.10){flush();run={x:left,right,y,last:y,n:0};}
+    run.x=Math.min(run.x,left);run.right=Math.max(run.right,right);run.last=y;run.n+=n;
+   }else if(run&&y-run.last>u*.10)flush();
+  }
+  flush();
+ }
+ return zones;
+}
+async function readMedia(worker,original,zones){
+ const rows=[],audit=[];let calls=0;
+ for(const z of zones){
+  let text='',confidence=0;
+  if(z.kind==='attachment'&&calls<2){
+   calls++;const c=document.createElement('canvas');c.width=Math.ceil(z.width);c.height=Math.ceil(z.end-z.y);
+   c.getContext('2d').drawImage(original,z.x,z.y,c.width,c.height,0,0,c.width,c.height);
+   try{
+    const r=await worker.recognize(c,{}, {text:true});text=String(r.data.text||'').trim();confidence=Number(r.data.confidence)||0;
+   }catch(e){audit.push({y:z.y,error:String(e)});}finally{c.width=c.height=1;}
+  }
+  const accepted=text.length>=8&&confidence>=65;
+  rows.push({kind:'media',text:accepted?'[ภาพแนบ — OCR ภายในภาพ]\n'+text:z.kind==='attachment'?'[แนบรูปภาพ — ข้อความในภาพไม่ยืนยัน]':'[ภาพ/Emoji]',y:z.y,end:z.end,x:z.x,right:z.x+z.width});
+  audit.push({...z,ocrAttempted:z.kind==='attachment'&&calls<=2,confidence,accepted,text:accepted?text:undefined});
+ }
+ return {rows,audit};
+}
+// Down-arrow or other overlay may cover the right edge. Warn, never reconstruct hidden content.
+function edgeOcclusion(ctx,w,h,u){
+ if(!u||h<u*2)return null;
+ const x=Math.max(0,Math.floor(w-u*1.2)),y=Math.max(0,Math.floor(h-u*1.4)),ww=w-x,hh=h-y;
+ const d=ctx.getImageData(x,y,ww,hh).data;let panel=0,arrow=0;
+ for(let j=0;j<d.length;j+=4){
+  const r=d[j],g=d[j+1],b=d[j+2];
+  if(r>=33&&r<=55&&Math.abs(r-g)<=6&&b>=g&&b-g<=12)panel++;
+  if(r>=115&&r<=220&&Math.max(r,g,b)-Math.min(r,g,b)<24)arrow++;
+ }
+ return panel/(ww*hh)>.22&&arrow/(ww*hh)>.005?{x,y,end:h,width:ww}:null;
+}
 function visualBlockPreview(section,strip,geometry,avatars,replies){
  const {textX:x,unit:u}=geometry,h=strip.height,w=strip.width;if(!x||!u)return [];
  const ctx=strip.getContext('2d'),d=ctx.getImageData(x,0,w-x,h).data,bands=[],ink=new Uint32Array(h);let start=-1,last=-1;
@@ -739,6 +803,7 @@ function visualBlockPreview(section,strip,geometry,avatars,replies){
  const wrap=document.createElement('div');wrap.style.position='relative';const img=document.createElement('img');img.src=section.querySelector('img').src;img.style.cssText='display:block;width:100%;height:auto';wrap.append(img);
  const rect=(y,end,left,width,color,label)=>{if(end<=y)return;const e=document.createElement('div');e.style.cssText='position:absolute;box-sizing:border-box;pointer-events:none;border:1px solid '+color+';top:'+100*y/h+'%;height:'+100*(end-y)/h+'%;left:'+100*left/w+'%;width:'+100*width/w+'%;color:'+color+';font:10px system-ui';e.textContent=label;wrap.append(e);};
  blocks.forEach((b,i)=>{rect(b.start,b.end,0,w,'#55aaff','B'+(i+1)+' '+b.kind);if(b.header){rect(...b.header,x,w-x,'#ffb020','Header candidate');const q=b.components;if(q)for(const [k,color] of [['username','#22ff88'],['badge','#ffb020'],['timestamp','#75b7ff']]){const p=q[k];if(p&&p.right>p.left)rect(q.top,q.bottom,x+p.left,p.right-p.left,color,k);}}if(b.reply)rect(...b.reply,x,w-x,'#c084fc','Reply');rect(...b.body,x,w-x,'#55aaff','Body');});
+ for(const z of mediaZones(ctx,x,w,h,u,blocks,[...reactionBoxes(ctx,x,h,w,u),...miniAvatarBoxes(ctx,x,h,replies)]))rect(z.y,z.end,x+z.x,z.width,'#e879f9','Media');
  for(const a of avatars)rect(a.y,Math.min(h,a.end),0,x,'#22ff88','Avatar');for(const z of [...reactionBoxes(ctx,x,h,w,u),...miniAvatarBoxes(ctx,x,h,replies)])rect(z.y,z.end,x+z.x,z.width,'#ff5577','Ignore');
  details.append(wrap);section.append(details);return blocks;
 }
@@ -755,7 +820,7 @@ function show(c,start,end,label){
 }
 $('run').onclick=async()=>{
  const files=Array.from($('files').files);if(files.length<1||files.length>20){$('status').textContent='เลือก 1–20 ภาพ';return;}
- $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('structured-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F3.7–F3.10 sequence guard + relative time + output'];
+ $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('structured-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F3.10 sequence + relative time + identity + media + clean output'];
  try{
   for(let i=0;i<files.length;i++){
    const next=await decode(files[i]);report.push('ภาพ '+(i+1)+': '+next.canvas.width+'×'+next.canvas.height+' crop='+next.cropped);
@@ -806,10 +871,15 @@ $('ocr').onclick=async()=>{
    const textCanvas=document.createElement('canvas');textCanvas.width=c.width-x;textCanvas.height=h;
    textCanvas.getContext('2d').drawImage(c,x,0,c.width-x,h,0,0,c.width-x,h);
    const maskCtx=textCanvas.getContext('2d');maskCtx.fillStyle='rgb(26,26,30)';
+   const media=mediaZones(ctx,x,c.width,h,u,evidence?.visualBlocks||[],[...reactions,...miniAvatars]);
+   const mediaOriginal=media.length?document.createElement('canvas'):null;
+   if(mediaOriginal){mediaOriginal.width=textCanvas.width;mediaOriginal.height=h;mediaOriginal.getContext('2d').drawImage(textCanvas,0,0);}
+   const occlusion=edgeOcclusion(ctx,c.width,h,u);
+   for(const z of media)maskCtx.fillRect(z.x,z.y,z.width,z.end-z.y);
    for(const b of [...reactions,...miniAvatars])maskCtx.fillRect(b.x,b.y,b.width,b.end-b.y);
    const preview=document.createElement('details'),label=document.createElement('summary'),masked=document.createElement('img');label.textContent='Mask preview · textX '+x+' · avatar '+geometry.avatarSize+' · '+(reactions.length+miniAvatars.length)+' ignore zones';masked.style.cssText='display:block;width:100%;height:auto';masked.src=textCanvas.toDataURL('image/png');preview.append(label,masked);strips[i].querySelector('details.mask-preview')?.remove();preview.className='mask-preview';strips[i].append(preview);
    registerVisual(avatars,registry);
-   let result,structured,headerRetries=[],bodyRetries=[];
+   let result,structured,headerRetries=[],bodyRetries=[],mediaAudit=[];
    try{
     result=await worker.recognize(textCanvas,{}, {blocks:true,text:true});
     structured=structuredLines(result.data,avatars,registry,x,replies,evidence?.visualBlocks||[],u);
@@ -817,14 +887,15 @@ $('ocr').onclick=async()=>{
     for(const row of structured.rows)if(row.kind==='header')castVote(row);
     captureNameCandidates(structured.rows,textCanvas,u);
     try{bodyRetries=await retryBodies(worker,textCanvas,structured,u);}catch(e){bodyRetries.push({error:String(e)});}
-   }finally{c.width=c.height=textCanvas.width=textCanvas.height=1;}
+    if(mediaOriginal){const m=await readMedia(worker,mediaOriginal,media);mediaAudit=m.audit;structured.rows.push(...m.rows);structured.rows.sort((a,b)=>(a.y??0)-(b.y??0));}
+   }finally{c.width=c.height=textCanvas.width=textCanvas.height=1;if(mediaOriginal)mediaOriginal.width=mediaOriginal.height=1;}
    // Reaction pixels are excluded before OCR; do not discard any recognized text by pattern.
-   audit.push({strip:i+1,textX:x,geometry,height:h,visualBands:bands,replyAnchors:replies,reactionBoxes:reactions,miniAvatarBoxes:miniAvatars,visualSpeakers:avatars.map(a=>({id:a.group.id,y:a.y,end:a.end,distance:a.distance,source:retained.includes(a)?'retained':'local'})),visualBlocks:evidence?.visualBlocks||[],messageBlocks:messageBlocks(structured.rows,avatars),headerRetries,bodyRetries,avatarCandidates:avatars.length,headers:structured.headers,reused:0,registrySize:registry.length,chars:structured.rows.map(r=>r.text).join('\n').length});
+   audit.push({strip:i+1,textX:x,geometry,height:h,visualBands:bands,replyAnchors:replies,reactionBoxes:reactions,miniAvatarBoxes:miniAvatars,visualSpeakers:avatars.map(a=>({id:a.group.id,y:a.y,end:a.end,distance:a.distance,source:retained.includes(a)?'retained':'local'})),visualBlocks:evidence?.visualBlocks||[],messageBlocks:messageBlocks(structured.rows,avatars),headerRetries,bodyRetries,mediaAudit,edgeOcclusion:occlusion,avatarCandidates:avatars.length,headers:structured.headers,reused:0,registrySize:registry.length,chars:structured.rows.map(r=>r.text).join('\n').length});
    $('status').textContent=$('status').textContent.split('\nOCR audit:')[0]+'\nOCR audit: '+JSON.stringify(audit);
    const raw=structured.rows.map(r=>r.text).join('\n');
    if(i&&strips[i-1].textContent.includes('รอยต่อไม่ปลอดภัย'))parts.push('[รอยต่อไม่ยืนยัน — อาจมีข้อความซ้ำ]');
    const leading=(evidence?.visualBlocks||[]).find(b=>b.kind==='continuation'&&b.start===0);
-   batches.push({rows:structured.rows,index:parts.length,safeFromPrevious:i>0&&strips[i-1].querySelector('p')?.textContent.includes('Safe Seam'),context:{reactions,avatars,unit:u,width:img.naturalWidth-x,leadingContinuation:leading?[leading.start,leading.end]:null}});parts.push(raw||'[อ่านข้อความในส่วนนี้ไม่ได้]');
+   batches.push({rows:structured.rows,index:parts.length,safeFromPrevious:i>0&&strips[i-1].querySelector('p')?.textContent.includes('Safe Seam'),context:{reactions,avatars,occlusion,unit:u,width:img.naturalWidth-x,leadingContinuation:leading?[leading.start,leading.end]:null}});parts.push(raw||'[อ่านข้อความในส่วนนี้ไม่ได้]');
    $('output').value=parts.join('\n');
   }
   $('raw-output').value=parts.join('\n');
