@@ -412,19 +412,154 @@ function normalizeTimestamp(s){
  const pad=n=>String(n).padStart(2,'0');
  return year+'-'+pad(month)+'-'+pad(day)+' '+pad(hour)+':'+pad(minute);
 }
+// F3.6: rendering is independent of OCR, visual segmentation and speaker matching.
+function canonicalName(row){
+ const votes=[...row.group.votes.entries()].sort((a,b)=>b[1].count-a[1].count||b[1].sum-a[1].sum);
+ const top=votes[0],next=votes[1];
+ const stable=!!(top&&(!next||(top[1].count>=2&&top[1].sum/top[1].count>=65&&top[1].count>next[1].count&&!(next[1].count>=2&&!nearName(top[0],next[0])))));
+ return {name:stable?top[0]:'ชื่อไม่ยืนยัน',stable};
+}
 function resolveRows(rows){
  let reused=0;
  const text=rows.map(row=>{
   if(!row.group){if(row.kind==='header-unverified'||row.kind==='header-candidate'){const m=row.text.match(/^(.*?)\s+(\d[\d/]{5,}(?:\s*BE)?[,]?\s*\d{1,2}:\d{2}.*)$/);if(m)return '[เวลาไม่ยืนยัน: '+m[2]+'] '+m[1];}return row.resolvedText??row.text;}
-  const votes=[...row.group.votes.entries()].sort((a,b)=>b[1].count-a[1].count||b[1].sum-a[1].sum);
-  const top=votes[0],next=votes[1];
-  const stable=!!(top&&(!next||(top[1].count>=2&&top[1].sum/top[1].count>=65&&top[1].count>next[1].count&&!(next[1].count>=2&&!nearName(top[0],next[0])))));
-  const name=stable?top[0]:'ชื่อไม่ยืนยัน';
+  const {name,stable}=canonicalName(row);
   if(stable&&name!==row.name)reused++;
   const time=row.dateUncertain||!validTimestamp(row.suffix)?'เวลาไม่ยืนยัน'+(row.suffix?': '+row.suffix:''):normalizeTimestamp(row.suffix);
   return '['+time+'] [S'+row.group.id+'] '+name;
  }).join('\n');
  return {text,reused};
+}
+const cleanHeader=r=>r.kind==='header'||r.kind==='header-candidate'||r.kind==='header-unverified';
+function displayDate(iso){
+ const d=new Date(iso+'T00:00:00Z');
+ return d.toLocaleDateString('en-US',{year:'numeric',month:'long',day:'numeric',timeZone:'UTC'});
+}
+function displayTime(normalized){
+ const [h,m]=normalized.slice(11).split(':').map(Number);
+ return (h%12||12)+':'+String(m).padStart(2,'0')+' '+(h>=12?'PM':'AM');
+}
+function displayName(name){
+ const t=String(name||'').trim();
+ // Keep role/character brackets as part of the display name; add one outer wrapper only.
+ return /^\[[^\[\]]*\]$/.test(t)?t:'['+t+']';
+}
+function rowOverlap(r,z){
+ if(!Number.isFinite(r.y)||!Number.isFinite(r.end)||!Number.isFinite(r.x)||!Number.isFinite(r.right))return 0;
+ const area=Math.max(1,(r.right-r.x)*(r.end-r.y));
+ const w=Math.max(0,Math.min(r.right,z.x+z.width)-Math.max(r.x,z.x));
+ const h=Math.max(0,Math.min(r.end,z.end)-Math.max(r.y,z.y));
+ return w*h/area;
+}
+// Only omit UI residue when its bounding box is inside an existing visual mask.
+// A text-only guess, e.g. a number, is never sufficient evidence for deletion.
+function cleanLine(r,context,stats){
+ const text=String(r.resolvedText??r.text??'').trim();
+ if(!text)return null;
+ const isBody=r.kind==='body'||r.kind==='reaction-candidate';
+ if(isBody&&context.reactions.some(z=>rowOverlap(r,z)>=.85)){
+  stats.maskedResidue++;return null;
+ }
+ const edit=text.match(/^(.*?)(?:\s*)\((?:edited)\)$/i);
+ if(isBody&&edit){stats.edited++;return {text:edit[1].trim(),edited:true,row:r,kind:'body'};}
+ if(isBody&&/^(?:[↪↳→>]\s*)?Forwarded$/i.test(text)){
+  stats.forwarded++;return {text:'Forwarded',row:r,kind:'forward-start'};
+ }
+ if(isBody&&/^#[\p{L}\p{N}_-]+\s*[·•*]\s*(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)(?:\s*[>›])?$/iu.test(text))
+  return {text,row:r,kind:'forward-source'};
+ // Standalone emoji remains content; an unrecognized glyph or numeric line remains visible.
+ const uncertain=isBody&&r.kind==='reaction-candidate';
+ if(uncertain)stats.uncertainResidue++;
+ return {text:uncertain?'[OCR ไม่ยืนยัน: '+text+']':text,row:r,kind:uncertain?'uncertain':r.kind==='reply-visual'?'reply':'body'};
+}
+function safeWrap(a,b,context){
+ if(!a||!b||a.kind!=='body'||b.kind!=='body'||a.edited||b.edited||a.strip!==b.strip)return false;
+ const p=a.row,q=b.row,u=context.unit,w=context.width;
+ if(!u||!w||!Number.isFinite(p.right)||!Number.isFinite(q.x)||!Number.isFinite(p.x)||!Number.isFinite(p.end)||!Number.isFinite(q.y))return false;
+ const gap=q.y-p.end;
+ // A previous line must approach the actual right edge and the next line
+ // must share its left alignment. Never join short messages or quote/list boundaries.
+ return p.right>=w*.91&&Math.abs(p.x-q.x)<=u*.06&&gap>=0&&gap<=u*.28&&
+   !/[.!?…:;。！？]$/u.test(a.text)&&!/^(?:[-*•>|@/#]|\d+[.)]\s)/u.test(b.text)&&
+   /[\u0E01-\u0E5B]$/u.test(a.text)&&/^[\u0E01-\u0E5B]/u.test(b.text);
+}
+function cleanTranscript(batches){
+ const stats={messages:0,unverifiedHeaders:0,continuations:0,unowned:0,replies:0,forwarded:0,edited:0,maskedResidue:0,uncertainResidue:0,wraps:0,unsafeSeams:0,uncertainTimes:0};
+ const blocks=[];let current=null,pending=[],lastContext=null;
+ const flush=()=>{if(current){blocks.push(current);current=null;}};
+ const orphan=(items,reason)=>{if(items.length){blocks.push({header:null,reply:[],body:items,reason});stats.unowned++;}};
+ const create=(r,reply=[])=>({header:r,reply,body:[]});
+ for(let i=0;i<batches.length;i++){
+  const batch=batches[i],ctx=batch.context||{},context={reactions:ctx.reactions||[],unit:ctx.unit||0,width:ctx.width||0};
+  const safe=i>0&&batch.safeFromPrevious===true;
+  if(i>0&&!safe){
+   flush();orphan(pending,'Reply ไม่ยืนยันเจ้าของ');pending=[];
+   blocks.push({seam:true});stats.unsafeSeams++;
+  }
+  let atStart=true,attached=false;
+  for(const r of batch.rows){
+   if(cleanHeader(r)){
+    flush();current=create(r,pending);pending=[];atStart=false;
+    stats.messages++;if(!r.group)stats.unverifiedHeaders++;
+    continue;
+   }
+   const item=cleanLine(r,context,stats);if(!item)continue;
+   item.strip=i;item.context=context;
+   if(item.kind==='reply'){pending.push(item);continue;}
+   // Only a proven leading continuation may inherit a preceding message across a safe seam.
+   if(atStart&&i>0&&current){
+    const lead=ctx.leadingContinuation;
+    const proven=safe&&lead&&Number.isFinite(r.y)&&Number.isFinite(r.end)&&r.y>=lead[0]&&r.end<=lead[1]&&current.header?.group&&!pending.length;
+    if(proven){if(!attached){stats.continuations++;attached=true;}}
+    else {flush();}
+   }
+   if(pending.length){
+    flush();orphan(pending,'Reply ไม่ยืนยันเจ้าของ');pending=[];
+   }
+   if(!current){current=create(null);current.reason='ไม่ยืนยันผู้พูด (ข้อความต่อเนื่อง)';stats.unowned++;}
+   current.body.push(item);
+  }
+  lastContext=context;
+ }
+ flush();orphan(pending,'Reply ไม่ยืนยันเจ้าของ');
+ let day=null;const out=[];
+ for(const block of blocks){
+  if(block.seam){out.push('[รอยต่อไม่ยืนยัน — อาจมีข้อความซ้ำ]');day=null;continue;}
+  const r=block.header,lines=[];
+  if(r?.group){
+   const {name,stable}=canonicalName(r);
+   const normalized=!r.dateUncertain&&validTimestamp(r.suffix)?normalizeTimestamp(r.suffix):null;
+   if(normalized){
+    const date=normalized.slice(0,10);
+    if(date!==day){out.push('['+displayDate(date)+']');day=date;}
+   }else{stats.uncertainTimes++;day=null;}
+   const label=stable?displayName(name):'[S'+r.group.id+' | ชื่อไม่ยืนยัน]';
+   lines.push(label+' - '+(normalized?displayTime(normalized):'[เวลาไม่ยืนยัน'+(r.suffix?': '+r.suffix:'')+']'));
+  }else if(r){lines.push('[Header ไม่ยืนยัน: '+r.text+']');day=null;}
+  else {lines.push('['+(block.reason||'ไม่ยืนยันผู้พูด')+']');}
+  if(block.reply.length){
+   stats.replies++;
+   lines.push('> Reply: '+block.reply[0].text);
+   for(const item of block.reply.slice(1))lines.push('> '+item.text);
+  }
+  let forwarded=false,previous=null;
+  for(const item of block.body){
+   if(item.kind==='forward-start'){
+    forwarded=true;previous=null;lines.push('> Forwarded');continue;
+   }
+   if(item.kind==='forward-source'&&forwarded){
+    lines.push('> Source: '+item.text);forwarded=false;previous=null;continue;
+   }
+   const value=(forwarded?'> ':'')+item.text+(item.edited?(item.text?' ':'')+'(edited)':'');
+   // Never join across strips or across forwarded/reply boundaries.
+   if(!forwarded&&safeWrap(previous,item,item.context)){
+    lines[lines.length-1]+=item.text+(item.edited?' (edited)':'');stats.wraps++;
+   }else if(value.trim())lines.push(value);
+   previous=forwarded?null:item;
+  }
+  out.push(lines.join('\n'));
+ }
+ return {text:out.join('\n\n'),stats};
 }
 
 async function decode(file){
@@ -515,7 +650,7 @@ function show(c,start,end,label){
 }
 $('run').onclick=async()=>{
  const files=Array.from($('files').files);if(files.length<1||files.length>20){$('status').textContent='เลือก 1–20 ภาพ';return;}
- $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F3.5 selective OCR + Thai name spacing + corroborated identity'];
+ $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('structured-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F3.6 clean transcript + preserved diagnostics'];
  try{
   for(let i=0;i<files.length;i++){
    const next=await decode(files[i]);report.push('ภาพ '+(i+1)+': '+next.canvas.width+'×'+next.canvas.height+' crop='+next.cropped);
@@ -538,7 +673,7 @@ $('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('status').
 $('ocr').onclick=async()=>{
  if(running)return;
  const strips=[...$('preview').querySelectorAll('section')];if(!strips.length)return;
- running=true;$('ocr').disabled=true;$('run').disabled=true;$('files').disabled=true;$('output').value='';
+ running=true;$('ocr').disabled=true;$('run').disabled=true;$('files').disabled=true;$('output').value='';$('structured-output').value='';$('raw-output').value='';
  let worker;const parts=[];const audit=[];const registry=[];const batches=[];$('copy-output').disabled=true;
  try{
   $('ocr-status').textContent='กำลังโหลด OCR ภาษาไทยและอังกฤษ…';
@@ -580,7 +715,8 @@ $('ocr').onclick=async()=>{
    $('status').textContent=$('status').textContent.split('\nOCR audit:')[0]+'\nOCR audit: '+JSON.stringify(audit);
    const raw=structured.rows.map(r=>r.text).join('\n');
    if(i&&strips[i-1].textContent.includes('รอยต่อไม่ปลอดภัย'))parts.push('[รอยต่อไม่ยืนยัน — อาจมีข้อความซ้ำ]');
-   batches.push({rows:structured.rows,index:parts.length});parts.push(raw||'[อ่านข้อความในส่วนนี้ไม่ได้]');
+   const leading=(evidence?.visualBlocks||[]).find(b=>b.kind==='continuation'&&b.start===0);
+   batches.push({rows:structured.rows,index:parts.length,safeFromPrevious:i>0&&strips[i-1].querySelector('p')?.textContent.includes('Safe Seam'),context:{reactions,unit:u,width:img.naturalWidth-x,leadingContinuation:leading?[leading.start,leading.end]:null}});parts.push(raw||'[อ่านข้อความในส่วนนี้ไม่ได้]');
    $('output').value=parts.join('\n');
   }
   $('raw-output').value=parts.join('\n');
@@ -596,8 +732,10 @@ $('ocr').onclick=async()=>{
    audit[i].structure=b.rows.map((r,index)=>({index,kind:r.kind||'unknown',y:r.y,x:r.x,username:r.username,rawName:r.rawName,badge:r.badge,components:r.components,nameUncertain:r.nameUncertain,recoveredIdentity:r.recoveredIdentity,dateUncertain:r.dateUncertain,timestamp:r.timestamp})).filter(r=>r.kind!=='body');
    audit[i].groups=b.rows.filter(r=>r.group).map(r=>({id:r.group.id,distance:r.distance,confidence:r.confidence,anchor:r.anchor,near:r.near}));
   }
-  $('output').value=parts.join('\n');
-  $('status').textContent=$('status').textContent.split('\nOCR audit:')[0]+'\nOCR audit: '+JSON.stringify(audit)+'\nCluster sizes: '+JSON.stringify(registry.filter(g=>!g.merged).map(g=>({id:g.id,samples:g.samples.length,votes:[...g.votes.values()].map(v=>v.count)})))+'\nFinal merges: '+JSON.stringify(merges)+'\nClipped recovery: '+JSON.stringify(clippedRecovery);
+  $('structured-output').value=parts.join('\n');
+  const clean=cleanTranscript(batches);
+  $('output').value=clean.text||$('structured-output').value;
+  $('status').textContent=$('status').textContent.split('\nOCR audit:')[0]+'\nOCR audit: '+JSON.stringify(audit)+'\nCluster sizes: '+JSON.stringify(registry.filter(g=>!g.merged).map(g=>({id:g.id,samples:g.samples.length,votes:[...g.votes.values()].map(v=>v.count)})))+'\nFinal merges: '+JSON.stringify(merges)+'\nClipped recovery: '+JSON.stringify(clippedRecovery)+'\nClean output audit: '+JSON.stringify(clean.stats);
   $('ocr-status').textContent='อ่านครบ '+strips.length+' ส่วน · Visual-guided OCR · ตรวจชื่อซ้ำแบบระมัดระวัง';
  }catch(e){$('ocr-status').textContent='OCR ไม่สำเร็จ: '+String(e)+' · เก็บผลที่อ่านได้แล้ว';}
  finally{try{if(worker)await worker.terminate();}finally{running=false;$('copy-output').disabled=false;$('ocr').disabled=false;$('run').disabled=false;$('files').disabled=false;}}
