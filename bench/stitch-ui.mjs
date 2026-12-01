@@ -231,7 +231,15 @@ function castVote(row){
  if(!row.group||!row.name||row.nameUncertain||row.group.partial)return;
  const v=row.group.votes.get(row.name)||{count:0,sum:0};v.count++;v.sum+=row.confidence;row.group.votes.set(row.name,v);
 }
-function validTimestamp(s){return !!s&&normalizeTimestamp(s)!==s;}
+// F3.8: preserve relative dates without inventing a capture date.
+function relativeTimestamp(s){
+ const m=String(s||'').trim().match(/^(Today|Yesterday)(?:\s+at)?\s+(\d{1,2}):(\d{2})\s*(AM|PM)?$/i);
+ if(!m)return null;
+ let h=+m[2],n=+m[3];if(n>59||h>23)return null;
+ if(m[4]){if(h<1||h>12)return null;h=h%12+(m[4].toUpperCase()==='PM'?12:0);}
+ return {day:m[1].toLowerCase()==='today'?'Today':'Yesterday',time:String(h).padStart(2,'0')+':'+String(n).padStart(2,'0')};
+}
+function validTimestamp(s){return !!s&&(!!relativeTimestamp(s)||normalizeTimestamp(s)!==s);}
 function partialDistance(part,full,fraction){
  let sum=0,n=0;
  for(let y=1;y<11;y++){
@@ -269,7 +277,7 @@ function structuredLines(data,avatars,registry,x,replies=[],visualBlocks=[],u=x)
   const m=t.match(/^(.*?)\s+(\d{1,2}\/\d{1,2}\/\d{2,4}(?:\s*BE)?[,]?\s*\d{1,2}:\d{2}.*)$/);
   const rough=t.match(/^(.*?)\s+(\d[\d/]{5,}.*?\d{1,2}:\d{2}.*)$/);
   if(candidates.length!==1){if(m)row.kind='header-candidate';continue;}
-  const a=candidates[0],match=m||rough;
+  const a=candidates[0],match=m||rough||t.match(/^(.*?)\s+((?:Today|Yesterday)(?:\s+at)?\s+\d{1,2}:\d{2}\s*(?:AM|PM)?)$/i);
   const block=visualBlocks.find(b=>b.kind==='message'&&Math.abs(b.avatarY-a.y)<u*.25);
   const band=block?.header;
   const overlap=band?Math.max(0,Math.min(row.end,band[1])-Math.max(row.y,band[0])):0;
@@ -323,13 +331,13 @@ function messageBlocks(rows,avatars){
 // Retry only a visually anchored, already recognized header with malformed time.
 // A retry never replaces body text or changes identity.
 function dominantDate(rows){
- const dates=rows.filter(r=>r.kind==='header'&&validTimestamp(r.suffix)).map(r=>normalizeTimestamp(r.suffix).slice(0,10));
+ const dates=rows.filter(r=>r.kind==='header'&&validTimestamp(r.suffix)&&!relativeTimestamp(r.suffix)).map(r=>normalizeTimestamp(r.suffix).slice(0,10));
  const counts=new Map();for(const d of dates)counts.set(d,(counts.get(d)||0)+1);
  const top=[...counts].sort((a,b)=>b[1]-a[1])[0];
  return top&&top[1]>=4&&top[1]/dates.length>=.8?top[0]:null;
 }
 function dateOutlier(s,expected){
- if(!expected||!validTimestamp(s))return false;
+ if(!expected||!validTimestamp(s)||relativeTimestamp(s))return false;
  return Math.abs(Date.parse(normalizeTimestamp(s).slice(0,10))-Date.parse(expected))>86400000;
 }
 function cleanTimestamp(s){return String(s||'').trim().replace(/\s*([/:,])\s*/g,'$1').replace(/\s+/g,' ');}
@@ -401,6 +409,7 @@ async function retryBodies(worker,canvas,structured,u){
  }return audit;
 }
 function normalizeTimestamp(s){
+ s=String(s||'');const rel=relativeTimestamp(s);if(rel)return rel.day+' '+rel.time;
  const m=s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})(\s*BE)?[,]?\s*(\d{1,2}):(\d{2})\s*(AM|PM)?$/i);
  if(!m)return s;
  let a=+m[1],b=+m[2],year=+m[3],hour=+m[5],minute=+m[6];
@@ -436,13 +445,13 @@ function displayDate(iso){
  return d.toLocaleDateString('en-US',{year:'numeric',month:'long',day:'numeric',timeZone:'UTC'});
 }
 function displayTime(normalized){
- const [h,m]=normalized.slice(11).split(':').map(Number);
+ const [h,m]=normalized.slice(-5).split(':').map(Number);
  return (h%12||12)+':'+String(m).padStart(2,'0')+' '+(h>=12?'PM':'AM');
 }
 function displayName(name){
  const t=String(name||'').trim();
  // Keep role/character brackets as part of the display name; add one outer wrapper only.
- return /^\[[^\[\]]*\]$/.test(t)?t:'['+t+']';
+ return /^\[[^\]]+\]/.test(t)?t:'['+t+']';
 }
 function rowOverlap(r,z){
  if(!Number.isFinite(r.y)||!Number.isFinite(r.end)||!Number.isFinite(r.x)||!Number.isFinite(r.right))return 0;
@@ -522,17 +531,21 @@ function cleanTranscript(batches){
   }
  }
  flush();orphan(pending,'Reply ไม่ยืนยันเจ้าของ');
- let day=null;const out=[];
+ let day=null,lastTime=null;const out=[];stats.sequenceWarnings=0;
  for(const block of blocks){
-  if(block.seam){out.push('[รอยต่อไม่ยืนยัน — อาจมีข้อความซ้ำ]');day=null;continue;}
+  if(block.seam){out.push('[รอยต่อไม่ยืนยัน — อาจมีข้อความซ้ำหรือขาดช่วง]');continue;}
   const r=block.header,lines=[];
   if(r?.group){
    const {name,stable}=canonicalName(r);
    const normalized=!r.dateUncertain&&validTimestamp(r.suffix)?normalizeTimestamp(r.suffix):null;
    if(normalized){
-    const date=normalized.slice(0,10);
-    if(date!==day){out.push('['+displayDate(date)+']');day=date;}
-   }else{stats.uncertainTimes++;day=null;}
+    const rel=relativeTimestamp(r.suffix),date=rel?rel.day:normalized.slice(0,10);
+    const comparable=rel?(rel.day==='Yesterday'?'0':'1')+' '+rel.time:normalized;
+    const type=rel?'relative':'absolute';
+    if(lastTime&&lastTime.type===type&&comparable<lastTime.value){out.push('[เตือน: เวลาในภาพย้อนกลับ — ตรวจลำดับภาพหรือ OCR]');stats.sequenceWarnings++;}
+    lastTime={type,value:comparable};
+    if(date!==day){out.push('['+(rel?date:displayDate(date))+']');day=date;}
+   }else{stats.uncertainTimes++;}
    const label=stable?displayName(name):'[S'+r.group.id+' | ชื่อไม่ยืนยัน]';
    lines.push(label+' - '+(normalized?displayTime(normalized):'[เวลาไม่ยืนยัน'+(r.suffix?': '+r.suffix:'')+']'));
   }else if(r){lines.push('[Header ไม่ยืนยัน: '+r.text+']');day=null;}
@@ -576,6 +589,26 @@ async function decode(file){
  }finally{URL.revokeObjectURL(url);if(raw){raw.width=1;raw.height=1;}}
 }
 // Find a shared quiet band; never discard overlap when no safe cut exists.
+// F3.7: destructive cuts require independent pixel corroboration.
+function seamDecision(p,pixel){
+ if(!p.ok)return {safe:false,reason:p.reason};
+ if(!Number.isFinite(p.relativeSupport)||p.relativeSupport<8)return {safe:false,reason:'ambiguous-support'};
+ if(!pixel||pixel.samples<80||pixel.bands<2||pixel.agreement<.78)return {safe:false,reason:'pixel-mismatch'};
+ return {safe:true,reason:'corroborated'};
+}
+function overlapPixels(a,b,shift){
+ if(a.width!==b.width)return null;
+ const w=a.width,h=Math.min(a.height-shift,b.height);if(h<24)return null;
+ const aa=a.getContext('2d').getImageData(0,shift,w,h).data,bb=b.getContext('2d').getImageData(0,0,w,h).data;
+ let samples=0,matched=0;const bands=new Set(),step=Math.max(2,Math.round(w/500));
+ for(let y=2;y<h-2;y+=step)for(let x=Math.round(w*.17);x<w*.88;x+=step){
+  const k=(y*w+x)*4;
+  if(Math.max(aa[k],aa[k+1],aa[k+2],bb[k],bb[k+1],bb[k+2])<=95)continue;
+  samples++;bands.add(Math.floor(y/Math.max(1,h/4)));
+  if(Math.max(Math.abs(aa[k]-bb[k]),Math.abs(aa[k+1]-bb[k+1]),Math.abs(aa[k+2]-bb[k+2]))<=38)matched++;
+ }
+ return {samples,bands:bands.size,agreement:samples?matched/samples:0};
+}
 function safeCut(a,b,shift,start){
  const w=a.width, overlap=Math.min(a.height-shift,b.height);
  if(w!==b.width||overlap<24)return null;
@@ -650,14 +683,16 @@ function show(c,start,end,label){
 }
 $('run').onclick=async()=>{
  const files=Array.from($('files').files);if(files.length<1||files.length>20){$('status').textContent='เลือก 1–20 ภาพ';return;}
- $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('structured-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F3.6 clean transcript + preserved diagnostics'];
+ $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('structured-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F3.7–F3.10 sequence guard + relative time + output'];
  try{
   for(let i=0;i<files.length;i++){
    const next=await decode(files[i]);report.push('ภาพ '+(i+1)+': '+next.canvas.width+'×'+next.canvas.height+' crop='+next.cropped);
    if(prev){const p=prev.cropped&&next.cropped?stitchPlan(prev.evidence,next.evidence):{ok:false,reason:'crop-unconfirmed'};
-    const cut=p.ok?safeCut(prev.canvas,next.canvas,p.shift,start):null;
+    const pixel=p.ok?overlapPixels(prev.canvas,next.canvas,p.shift):null;
+    const guard=seamDecision(p,pixel);
+    const cut=guard.safe?safeCut(prev.canvas,next.canvas,p.shift,start):null;
     const safe=cut!==null;
-    report.push(i+'→'+(i+1)+' '+JSON.stringify({...p,safe,cutOld:safe?p.shift+cut:null,cutNew:cut}));
+    report.push(i+'→'+(i+1)+' '+JSON.stringify({...p,pixel,guard:guard.reason,safe,cutOld:safe?p.shift+cut:null,cutNew:cut}));
     show(prev.canvas,start,safe?p.shift+cut:prev.canvas.height,safe?'ภาพ '+i+' · Safe Seam':'ภาพ '+i+' · เก็บพื้นที่ซ้อน (รอยต่อไม่ปลอดภัย)');
     start=safe?cut:0;
     prev.canvas.width=1;prev.canvas.height=1;
