@@ -667,21 +667,37 @@ async function decode(file){
 function seamDecision(p,pixel){
  if(!p.ok)return {safe:false,reason:p.reason};
  if(!Number.isFinite(p.relativeSupport)||p.relativeSupport<8)return {safe:false,reason:'ambiguous-support'};
- if(!pixel||pixel.samples<80||pixel.bands<2||pixel.agreement<.78)return {safe:false,reason:'pixel-mismatch'};
- return {safe:true,reason:'corroborated'};
+ if(!pixel||pixel.samples<80||pixel.bands<2)return {safe:false,reason:'insufficient-pixels'};
+ if(pixel.agreement>=.78)return {safe:true,reason:'corroborated'};
+ const e=pixel.edges;
+ if(e&&e.samples>=120&&e.bands>=2&&e.lanes>=2&&e.agreement>=.86&&e.minDirection>=.80)
+  return {safe:true,reason:'corroborated-structure'};
+ return {safe:false,reason:'pixel-mismatch'};
 }
+// Content core excludes floating right-edge controls. Independent bilateral
+// glyph-edge evidence tolerates brightness changes without relaxing the raw threshold.
 function overlapPixels(a,b,shift){
  if(a.width!==b.width)return null;
  const w=a.width,h=Math.min(a.height-shift,b.height);if(h<24)return null;
  const aa=a.getContext('2d').getImageData(0,shift,w,h).data,bb=b.getContext('2d').getImageData(0,0,w,h).data;
- let samples=0,matched=0;const bands=new Set(),step=Math.max(2,Math.round(w/500));
- for(let y=2;y<h-2;y+=step)for(let x=Math.round(w*.17);x<w*.88;x+=step){
-  const k=(y*w+x)*4;
-  if(Math.max(aa[k],aa[k+1],aa[k+2],bb[k],bb[k+1],bb[k+2])<=95)continue;
-  samples++;bands.add(Math.floor(y/Math.max(1,h/4)));
-  if(Math.max(Math.abs(aa[k]-bb[k]),Math.abs(aa[k+1]-bb[k+1]),Math.abs(aa[k+2]-bb[k+2]))<=38)matched++;
+ const step=Math.max(2,Math.round(w/500)),lo=Math.round(w*.17),hi=Math.floor(w*.84);
+ let samples=0,matched=0,ea=0,eb=0,ma=0,mb=0;
+ const bands=new Set(),edgeBands=new Set(),lanes=new Set();
+ const lum=(d,k)=>Math.max(d[k],d[k+1],d[k+2]);
+ const agrees=(a,b)=>Math.abs(a)>=18&&Math.abs(b)>=9&&Math.sign(a)===Math.sign(b);
+ for(let y=2;y<h-2;y+=step)for(let x=lo;x<hi;x+=step){
+  const k=(y*w+x)*4,band=Math.min(3,Math.floor(y/Math.max(1,h/4)));
+  if(Math.max(lum(aa,k),lum(bb,k))>95){
+   samples++;bands.add(band);
+   if(Math.max(Math.abs(aa[k]-bb[k]),Math.abs(aa[k+1]-bb[k+1]),Math.abs(aa[k+2]-bb[k+2]))<=38)matched++;
+  }
+  const ax=lum(aa,k+4)-lum(aa,k-4),ay=lum(aa,k+w*4)-lum(aa,k-w*4);
+  const bx=lum(bb,k+4)-lum(bb,k-4),by=lum(bb,k+w*4)-lum(bb,k-w*4);
+  if(Math.max(Math.abs(ax),Math.abs(ay))>=18){ea++;if(agrees(ax,bx)||agrees(ay,by)){ma++;edgeBands.add(band);lanes.add(Math.min(2,Math.floor((x-lo)/Math.max(1,(hi-lo)/3))));}}
+  if(Math.max(Math.abs(bx),Math.abs(by))>=18){eb++;if(agrees(bx,ax)||agrees(by,ay))mb++;}
  }
- return {samples,bands:bands.size,agreement:samples?matched/samples:0};
+ const edges={samples:Math.min(ea,eb),bands:edgeBands.size,lanes:lanes.size,agreement:(ma+mb)/Math.max(1,ea+eb),minDirection:Math.min(ma/Math.max(1,ea),mb/Math.max(1,eb))};
+ return {samples,bands:bands.size,agreement:samples?matched/samples:0,edges,region:[lo,hi]};
 }
 function safeCut(a,b,shift,start){
  const w=a.width, overlap=Math.min(a.height-shift,b.height);
@@ -784,14 +800,36 @@ async function readMedia(worker,original,zones){
 // Down-arrow or other overlay may cover the right edge. Warn, never reconstruct hidden content.
 function edgeOcclusion(ctx,w,h,u){
  if(!u||h<u*2)return null;
- const x=Math.max(0,Math.floor(w-u*1.2)),y=Math.max(0,Math.floor(h-u*1.4)),ww=w-x,hh=h-y;
- const d=ctx.getImageData(x,y,ww,hh).data;let panel=0,arrow=0;
- for(let j=0;j<d.length;j+=4){
-  const r=d[j],g=d[j+1],b=d[j+2];
-  if(r>=33&&r<=55&&Math.abs(r-g)<=6&&b>=g&&b-g<=12)panel++;
-  if(r>=115&&r<=220&&Math.max(r,g,b)-Math.min(r,g,b)<24)arrow++;
+ const x0=Math.max(0,Math.floor(w-u*1.55)),y0=Math.max(0,Math.floor(h-u*2.1)),ww=w-x0,hh=h-y0;
+ const d=ctx.getImageData(x0,y0,ww,hh).data;
+ const panel=k=>d[k]>=33&&d[k]<=55&&Math.abs(d[k]-d[k+1])<=6&&d[k+2]>=d[k+1]&&d[k+2]-d[k+1]<=12;
+ const runs=[];let run=null;
+ const flush=()=>{if(run)runs.push(run);run=null;};
+ for(let y=0;y<hh;y++){
+  let a=ww,b=0,n=0;
+  for(let x=0;x<ww;x++)if(panel((y*ww+x)*4)){a=Math.min(a,x);b=x+1;n++;}
+  if(n>=u*.38&&b-a<=u*1.4){if(!run)run={x:a,right:b,y,end:y+1};else{run.x=Math.min(run.x,a);run.right=Math.max(run.right,b);run.end=y+1;}}
+  else flush();
  }
- return panel/(ww*hh)>.22&&arrow/(ww*hh)>.005?{x,y,end:h,width:ww}:null;
+ flush();
+ for(const z of runs.sort((a,b)=>(b.end-b.y)-(a.end-a.y))){
+  const width=z.right-z.x,height=z.end-z.y,area=width*height;
+  if(width<u*.42||width>u*1.35||height<u*.30||height>u*1.4||width/height<.65||width/height>1.9||x0+z.right<w*.91)continue;
+  let fill=0,arrow=0,color=0;
+  for(let y=z.y;y<z.end;y++)for(let x=z.x;x<z.right;x++){
+   const k=(y*ww+x)*4,r=d[k],g=d[k+1],b=d[k+2],hi=Math.max(r,g,b),lo=Math.min(r,g,b);
+   if(panel(k))fill++;if(r>=115&&r<=220&&hi-lo<24)arrow++;if(hi>95&&hi-lo>40)color++;
+  }
+  if(fill/area<.55||arrow/area<.005||color/area>.03)continue;
+  const pad=Math.ceil(u*.055),left=Math.max(0,x0+z.x-pad),top=Math.max(0,y0+z.y-pad),right=Math.min(w,x0+z.right+pad);
+  return {x:left,y:top,end:Math.min(h,y0+z.end+pad),width:right-left};
+ }
+ return null;
+}
+function occlusionTouches(r,z,u){
+ if(!z||!Number.isFinite(r.y)||!Number.isFinite(r.end)||!Number.isFinite(r.right)||!Number.isFinite(r.x))return false;
+ const overlap=Math.min(r.end,z.end)-Math.max(r.y,z.y);
+ return overlap>=Math.max(2,(r.end-r.y)*.25)&&r.right>=z.x-Math.max(3,u*.10)&&r.x<z.x+z.width;
 }
 function visualBlockPreview(section,strip,geometry,avatars,replies){
  const {textX:x,unit:u}=geometry,h=strip.height,w=strip.width;if(!x||!u)return [];
@@ -806,22 +844,24 @@ function visualBlockPreview(section,strip,geometry,avatars,replies){
  blocks.forEach((b,i)=>{rect(b.start,b.end,0,w,'#55aaff','B'+(i+1)+' '+b.kind);if(b.header){rect(...b.header,x,w-x,'#ffb020','Header candidate');const q=b.components;if(q)for(const [k,color] of [['username','#22ff88'],['badge','#ffb020'],['timestamp','#75b7ff']]){const p=q[k];if(p&&p.right>p.left)rect(q.top,q.bottom,x+p.left,p.right-p.left,color,k);}}if(b.reply)rect(...b.reply,x,w-x,'#c084fc','Reply');rect(...b.body,x,w-x,'#55aaff','Body');});
  for(const z of mediaZones(ctx,x,w,h,u,blocks,[...reactionBoxes(ctx,x,h,w,u),...miniAvatarBoxes(ctx,x,h,replies)]))rect(z.y,z.end,x+z.x,z.width,'#e879f9','Media');
  for(const a of avatars)rect(a.y,Math.min(h,a.end),0,x,'#22ff88','Avatar');for(const z of [...reactionBoxes(ctx,x,h,w,u),...miniAvatarBoxes(ctx,x,h,replies)])rect(z.y,z.end,x+z.x,z.width,'#ff5577','Ignore');
+ const occlusion=stripEvidence.get(section)?.occlusion;if(occlusion)rect(occlusion.y,occlusion.end,occlusion.x,occlusion.width,'#ff5577','UI mask');
  details.append(wrap);section.append(details);return blocks;
 }
-function show(c,start,end,label){
+function show(c,start,end,label,incoming=null){
  const height=end-start;if(height<=0)return;
  const section=document.createElement('section'),p=document.createElement('p');
  const ctx=c.getContext('2d'),geometry=layoutGeometry(ctx,c.width,c.height),x=geometry.textX,u=geometry.unit;
  const avatars=(x?avatarRows(ctx,c.width,c.height,x,u):[]).filter(a=>a.end>start&&a.y<end&&Math.min(a.end,end)-Math.max(a.y,start)>=u*.55).map(a=>({...a,y:Math.max(0,a.y-start),end:Math.min(end,a.end)-start,partial:a.y<start||a.end>=end}));
  const replies=(x?replyAnchors(ctx,x,c.height,u):[]).filter(a=>a.y>=start&&a.y<end).map(a=>({y:a.y-start,end:a.end-start}));
- stripEvidence.set(section,{avatars,replies,geometry});p.textContent=label;section.append(p);
+ const fullOcclusion=edgeOcclusion(ctx,c.width,c.height,u);const occlusion=fullOcclusion&&fullOcclusion.end>start&&fullOcclusion.y<end?{...fullOcclusion,y:Math.max(0,fullOcclusion.y-start),end:Math.min(height,fullOcclusion.end-start)}:null;
+ stripEvidence.set(section,{avatars,replies,geometry,occlusion,originStart:start,incoming});p.textContent=label;section.append(p);
  // Encode each retained strip independently; release the full-size canvas.
  const strip=document.createElement('canvas');strip.width=c.width;strip.height=height;strip.getContext('2d').drawImage(c,0,start,c.width,height,0,0,c.width,height);
- const img=document.createElement('img');img.style.cssText='display:block;width:100%;height:auto';img.alt=label;img.src=strip.toDataURL('image/png');section.append(img); const blocks=visualBlockPreview(section,strip,geometry,avatars,replies); stripEvidence.get(section).visualBlocks=blocks; const debug=document.createElement('details'),summary=document.createElement('summary');summary.textContent='Geometry before OCR · '+JSON.stringify(geometry);debug.append(summary);const overlay=document.createElement('canvas');overlay.width=c.width;overlay.height=height;const dc=overlay.getContext('2d');dc.drawImage(strip,0,0);if(x){dc.fillStyle='rgba(255,70,70,.16)';dc.fillRect(0,0,x,height);dc.strokeStyle='#22ff88';dc.lineWidth=3;dc.beginPath();dc.moveTo(x,0);dc.lineTo(x,height);dc.stroke();dc.strokeStyle='#ffb020';for(const a of avatars)dc.strokeRect(1,a.y,x-2,Math.min(height,a.end)-a.y);dc.strokeStyle='#55aaff';for(const a of replies)dc.strokeRect(1,a.y,x-2,Math.min(height,a.end)-a.y);for(const b of [...reactionBoxes(strip.getContext('2d'),x,height,c.width,u),...miniAvatarBoxes(strip.getContext('2d'),x,height,replies)]){dc.strokeStyle='#ff5577';dc.strokeRect(x+b.x,b.y,b.width,b.end-b.y);}}const di=document.createElement('img');di.alt='Geometry overlay';di.style.cssText='display:block;width:100%;height:auto';di.src=overlay.toDataURL('image/png');debug.append(di);section.append(debug);overlay.width=overlay.height=1;$('preview').append(section);strip.width=1;strip.height=1;
+ const img=document.createElement('img');img.style.cssText='display:block;width:100%;height:auto';img.alt=label;img.src=strip.toDataURL('image/png');section.append(img); if(occlusion){const sc=strip.getContext('2d');sc.fillStyle='rgb(26,26,30)';sc.fillRect(occlusion.x,occlusion.y,occlusion.width,occlusion.end-occlusion.y);} const blocks=visualBlockPreview(section,strip,geometry,avatars,replies); stripEvidence.get(section).visualBlocks=blocks; const debug=document.createElement('details'),summary=document.createElement('summary');summary.textContent='Geometry before OCR · '+JSON.stringify(geometry);debug.append(summary);const overlay=document.createElement('canvas');overlay.width=c.width;overlay.height=height;const dc=overlay.getContext('2d');dc.drawImage(strip,0,0);if(x){dc.fillStyle='rgba(255,70,70,.16)';dc.fillRect(0,0,x,height);dc.strokeStyle='#22ff88';dc.lineWidth=3;dc.beginPath();dc.moveTo(x,0);dc.lineTo(x,height);dc.stroke();dc.strokeStyle='#ffb020';for(const a of avatars)dc.strokeRect(1,a.y,x-2,Math.min(height,a.end)-a.y);dc.strokeStyle='#55aaff';for(const a of replies)dc.strokeRect(1,a.y,x-2,Math.min(height,a.end)-a.y);for(const b of [...reactionBoxes(strip.getContext('2d'),x,height,c.width,u),...miniAvatarBoxes(strip.getContext('2d'),x,height,replies)]){dc.strokeStyle='#ff5577';dc.strokeRect(x+b.x,b.y,b.width,b.end-b.y);}}const di=document.createElement('img');di.alt='Geometry overlay';di.style.cssText='display:block;width:100%;height:auto';di.src=overlay.toDataURL('image/png');debug.append(di);section.append(debug);overlay.width=overlay.height=1;$('preview').append(section);strip.width=1;strip.height=1;
 }
 $('run').onclick=async()=>{
  const files=Array.from($('files').files);if(files.length<1||files.length>20){$('status').textContent='เลือก 1–20 ภาพ';return;}
- $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('structured-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0;const report=['F3.10 sequence + relative time + identity + media + clean output'];
+ $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('structured-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0,incoming=null;const report=['F3.10 sequence + relative time + identity + media + clean output'];
  try{
   for(let i=0;i<files.length;i++){
    const next=await decode(files[i]);report.push('ภาพ '+(i+1)+': '+next.canvas.width+'×'+next.canvas.height+' crop='+next.cropped);
@@ -831,12 +871,12 @@ $('run').onclick=async()=>{
     const cut=guard.safe?safeCut(prev.canvas,next.canvas,p.shift,start):null;
     const safe=cut!==null;
     report.push(i+'→'+(i+1)+' '+JSON.stringify({...p,pixel,guard:guard.reason,safe,cutOld:safe?p.shift+cut:null,cutNew:cut}));
-    show(prev.canvas,start,safe?p.shift+cut:prev.canvas.height,safe?'ภาพ '+i+' · Safe Seam':'ภาพ '+i+' · เก็บพื้นที่ซ้อน (รอยต่อไม่ปลอดภัย)');
-    start=safe?cut:0;
+    show(prev.canvas,start,safe?p.shift+cut:prev.canvas.height,safe?'ภาพ '+i+' · Safe Seam':'ภาพ '+i+' · เก็บพื้นที่ซ้อน (รอยต่อไม่ปลอดภัย)',incoming);
+    incoming={...p,safe,guard:guard.reason};start=safe?cut:0;
     prev.canvas.width=1;prev.canvas.height=1;
    }prev=next;$('status').textContent=report.join('\n');await new Promise(r=>setTimeout(r,0));
   }
-  if(prev)show(prev.canvas,start,prev.canvas.height,'ภาพสุดท้าย');
+  if(prev)show(prev.canvas,start,prev.canvas.height,'ภาพสุดท้าย',incoming);
   report.push('Visual blocks (OCR calls 0): '+JSON.stringify([...$('preview').querySelectorAll('section')].map(s=>stripEvidence.get(s)?.visualBlocks??[])));
  }catch(e){report.push('Error: '+String(e));}
  finally{if(prev){prev.canvas.width=1;prev.canvas.height=1;}$('status').textContent=report.join('\n');$('run').disabled=false;$('files').disabled=false;$('copy').disabled=false;$('ocr').disabled=!$('preview').querySelector('img');}
@@ -875,10 +915,12 @@ $('ocr').onclick=async()=>{
    const media=mediaZones(ctx,x,c.width,h,u,evidence?.visualBlocks||[],[...reactions,...miniAvatars]);
    const mediaOriginal=media.length?document.createElement('canvas'):null;
    if(mediaOriginal){mediaOriginal.width=textCanvas.width;mediaOriginal.height=h;mediaOriginal.getContext('2d').drawImage(textCanvas,0,0);}
-   const occlusion=edgeOcclusion(ctx,c.width,h,u);
+   const absoluteOcclusion=evidence?.occlusion||null;
+    const occlusion=absoluteOcclusion?{...absoluteOcclusion,x:absoluteOcclusion.x-x}:null;
+    if(occlusion)maskCtx.fillRect(occlusion.x,occlusion.y,occlusion.width,occlusion.end-occlusion.y);
    for(const z of media)maskCtx.fillRect(z.x,z.y,z.width,z.end-z.y);
    for(const b of [...reactions,...miniAvatars])maskCtx.fillRect(b.x,b.y,b.width,b.end-b.y);
-   const preview=document.createElement('details'),label=document.createElement('summary'),masked=document.createElement('img');label.textContent='Mask preview · textX '+x+' · avatar '+geometry.avatarSize+' · '+(reactions.length+miniAvatars.length)+' ignore zones';masked.style.cssText='display:block;width:100%;height:auto';masked.src=textCanvas.toDataURL('image/png');preview.append(label,masked);strips[i].querySelector('details.mask-preview')?.remove();preview.className='mask-preview';strips[i].append(preview);
+   const preview=document.createElement('details'),label=document.createElement('summary'),masked=document.createElement('img');label.textContent='Mask preview · textX '+x+' · avatar '+geometry.avatarSize+' · '+(reactions.length+miniAvatars.length+(occlusion?1:0))+' ignore zones';masked.style.cssText='display:block;width:100%;height:auto';masked.src=textCanvas.toDataURL('image/png');preview.append(label,masked);strips[i].querySelector('details.mask-preview')?.remove();preview.className='mask-preview';strips[i].append(preview);
    registerVisual(avatars,registry);
    let result,structured,headerRetries=[],bodyRetries=[],mediaAudit=[];
    try{
@@ -896,7 +938,7 @@ $('ocr').onclick=async()=>{
    const raw=String(result?.data?.text||'').trim()||structured.rows.filter(r=>r.kind!=='media').map(r=>r.text).join('\n');
    if(i&&strips[i-1].textContent.includes('รอยต่อไม่ปลอดภัย'))parts.push('[รอยต่อไม่ยืนยัน — อาจมีข้อความซ้ำ]');
    const leading=(evidence?.visualBlocks||[]).find(b=>b.kind==='continuation'&&b.start===0);
-   batches.push({rows:structured.rows,index:parts.length,safeFromPrevious:i>0&&strips[i-1].querySelector('p')?.textContent.includes('Safe Seam'),context:{reactions,avatars,occlusion,unit:u,width:img.naturalWidth-x,leadingContinuation:leading?[leading.start,leading.end]:null}});parts.push(raw||'[อ่านข้อความในส่วนนี้ไม่ได้]');
+   batches.push({rows:structured.rows,index:parts.length,safeFromPrevious:i>0&&strips[i-1].querySelector('p')?.textContent.includes('Safe Seam'),context:{reactions,avatars,occlusion,unit:u,width:img.naturalWidth-x,height:h,originStart:evidence?.originStart??0,incoming:evidence?.incoming,leadingContinuation:leading?[leading.start,leading.end]:null}});parts.push(raw||'[อ่านข้อความในส่วนนี้ไม่ได้]');
    $('output').value=parts.join('\n');
   }
   $('raw-output').value=parts.join('\n');
