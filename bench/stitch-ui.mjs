@@ -485,7 +485,7 @@ function safeWrap(a,b,context){
 }
 function cleanTranscript(batches){
  const stats={messages:0,unverifiedHeaders:0,continuations:0,unowned:0,replies:0,forwarded:0,edited:0,maskedResidue:0,uncertainResidue:0,wraps:0,unsafeSeams:0,uncertainTimes:0};
- const blocks=[];let current=null,pending=[],lastContext=null;
+ const blocks=[];let current=null,pending=[];
  const flush=()=>{if(current){blocks.push(current);current=null;}};
  const orphan=(items,reason)=>{if(items.length){blocks.push({header:null,reply:[],body:items,reason});stats.unowned++;}};
  const create=(r,reply=[])=>({header:r,reply,body:[]});
@@ -511,15 +511,15 @@ function cleanTranscript(batches){
     const lead=ctx.leadingContinuation;
     const proven=safe&&lead&&Number.isFinite(r.y)&&Number.isFinite(r.end)&&r.y>=lead[0]&&r.end<=lead[1]&&current.header?.group&&!pending.length;
     if(proven){if(!attached){stats.continuations++;attached=true;}}
-    else {flush();}
+    else {flush();atStart=false;}
    }
    if(pending.length){
     flush();orphan(pending,'Reply ไม่ยืนยันเจ้าของ');pending=[];
    }
    if(!current){current=create(null);current.reason='ไม่ยืนยันผู้พูด (ข้อความต่อเนื่อง)';stats.unowned++;}
    current.body.push(item);
+   if(!attached)atStart=false;
   }
-  lastContext=context;
  }
  flush();orphan(pending,'Reply ไม่ยืนยันเจ้าของ');
  let day=null;const out=[];
