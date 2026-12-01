@@ -605,7 +605,7 @@ function cleanTranscript(batches,groups=[]){
   if(ctx.occlusion&&current){current.body.push({kind:'uncertain',text:'[ขอบภาพอาจมี UI บัง — ตรวจภาพต้นฉบับ]',strip:i,row:{},context});stats.occlusionWarnings++;}
  }
  flush();orphan(pending,'Reply ไม่ยืนยันเจ้าของ');
- let day=null,lastTime=null;const out=[];stats.sequenceWarnings=0;stats.media=stats.media||0;
+ let day=null,lastTime=null;const out=[];stats.sequenceWarnings=0;
  for(const block of blocks){
   if(block.seam){out.push('[รอยต่อไม่ยืนยัน — อาจมีข้อความซ้ำหรือขาดช่วง]');continue;}
   const r=block.header,lines=[];
@@ -766,8 +766,9 @@ function mediaZones(ctx,x,w,h,u,blocks,excluded=[]){
 async function readMedia(worker,original,zones){
  const rows=[],audit=[];let calls=0;
  for(const z of zones){
-  let text='',confidence=0;
+  let text='',confidence=0,attempted=false;
   if(z.kind==='attachment'&&calls<2){
+   attempted=true;
    calls++;const c=document.createElement('canvas');c.width=Math.ceil(z.width);c.height=Math.ceil(z.end-z.y);
    c.getContext('2d').drawImage(original,z.x,z.y,c.width,c.height,0,0,c.width,c.height);
    try{
@@ -776,7 +777,7 @@ async function readMedia(worker,original,zones){
   }
   const accepted=text.length>=8&&confidence>=65;
   rows.push({kind:'media',text:accepted?'[ภาพแนบ — OCR ภายในภาพ]\n'+text:z.kind==='attachment'?'[แนบรูปภาพ — ข้อความในภาพไม่ยืนยัน]':'[ภาพ/Emoji]',y:z.y,end:z.end,x:z.x,right:z.x+z.width});
-  audit.push({...z,ocrAttempted:z.kind==='attachment'&&calls<=2,confidence,accepted,text:accepted?text:undefined});
+  audit.push({...z,ocrAttempted:attempted,confidence,accepted,text:accepted?text:undefined});
  }
  return {rows,audit};
 }
@@ -892,7 +893,7 @@ $('ocr').onclick=async()=>{
    // Reaction pixels are excluded before OCR; do not discard any recognized text by pattern.
    audit.push({strip:i+1,textX:x,geometry,height:h,visualBands:bands,replyAnchors:replies,reactionBoxes:reactions,miniAvatarBoxes:miniAvatars,visualSpeakers:avatars.map(a=>({id:a.group.id,y:a.y,end:a.end,distance:a.distance,source:retained.includes(a)?'retained':'local'})),visualBlocks:evidence?.visualBlocks||[],messageBlocks:messageBlocks(structured.rows,avatars),headerRetries,bodyRetries,mediaAudit,edgeOcclusion:occlusion,avatarCandidates:avatars.length,headers:structured.headers,reused:0,registrySize:registry.length,chars:structured.rows.map(r=>r.text).join('\n').length});
    $('status').textContent=$('status').textContent.split('\nOCR audit:')[0]+'\nOCR audit: '+JSON.stringify(audit);
-   const raw=structured.rows.map(r=>r.text).join('\n');
+   const raw=String(result?.data?.text||'').trim()||structured.rows.filter(r=>r.kind!=='media').map(r=>r.text).join('\n');
    if(i&&strips[i-1].textContent.includes('รอยต่อไม่ปลอดภัย'))parts.push('[รอยต่อไม่ยืนยัน — อาจมีข้อความซ้ำ]');
    const leading=(evidence?.visualBlocks||[]).find(b=>b.kind==='continuation'&&b.start===0);
    batches.push({rows:structured.rows,index:parts.length,safeFromPrevious:i>0&&strips[i-1].querySelector('p')?.textContent.includes('Safe Seam'),context:{reactions,avatars,occlusion,unit:u,width:img.naturalWidth-x,leadingContinuation:leading?[leading.start,leading.end]:null}});parts.push(raw||'[อ่านข้อความในส่วนนี้ไม่ได้]');
@@ -902,7 +903,7 @@ $('ocr').onclick=async()=>{
   const merges=mergeFinal(registry,batches);
   const clippedRecovery=recoverClipped(registry,batches);
   const leadingRecovery=recoverLeadingOrphans(registry,batches);
-  const clusterRetries=await retryClusters(worker,registry);
+  let clusterRetries=[];try{clusterRetries=await retryClusters(worker,registry);}catch(e){clusterRetries.push({error:String(e)});}
   for(const b of batches)for(const r of b.rows)if(r.group&&!validTimestamp(r.suffix))r.dateUncertain=true;
   const dates=batches.flatMap(b=>b.rows).filter(r=>r.group).map(r=>normalizeTimestamp(r.suffix)).filter(t=>/^\d{4}-\d{2}-\d{2} /.test(t));
   const counts=new Map();for(const t of dates){const d=t.slice(0,10);counts.set(d,(counts.get(d)||0)+1);}const dominant=[...counts].sort((a,b)=>b[1]-a[1])[0];
