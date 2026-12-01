@@ -134,7 +134,7 @@ function mergeFinal(registry,batches){
   audit.push({from:g.id,to:best.q.id,d:best.d,margin:second?second.d-best.d:null,nameMatch:!!same,accepted:!!(same&&margin)});
   if(!same||!margin)continue;
   for(const b of batches)for(const r of b.rows)if(r.group===g)r.group=best.q;
-  for(const [n,v] of g.votes){const old=best.q.votes.get(n)||{count:0,sum:0};best.q.votes.set(n,{count:old.count+v.count,sum:old.sum+v.sum});}best.q.samples.push(...g.samples);g.merged=true;
+  for(const [n,v] of g.votes){const old=best.q.votes.get(n)||{count:0,sum:0};best.q.votes.set(n,{count:old.count+v.count,sum:old.sum+v.sum});}best.q.samples.push(...g.samples);if(g.retryCrops?.length){keepNameCrops(best.q,[...(best.q.retryCrops||[]),...g.retryCrops]);delete g.retryCrops;}g.merged=true;
  }
  return audit;
 }
@@ -380,7 +380,7 @@ function timestampCandidate(s,expected){
  return validTimestamp(t)&&!dateOutlier(t,expected)?t:null;
 }
 // Single-line retry: a padded, enlarged crop; restore default full-strip PSM.
-async function retryLine(worker,canvas,box){
+async function retryLine(worker,canvas,box,contrast=false){
  const left=Math.max(0,Math.floor(box.left)),top=Math.max(0,Math.floor(box.top));
  const right=Math.min(canvas.width,Math.ceil(box.right)),bottom=Math.min(canvas.height,Math.ceil(box.bottom));
  if(right<=left||bottom<=top)return {text:'',confidence:0};
@@ -388,6 +388,7 @@ async function retryLine(worker,canvas,box){
  c.width=(right-left)*2+pad*2;c.height=(bottom-top)*2+pad*2;
  const ctx=c.getContext('2d');ctx.fillStyle='rgb(26,26,30)';ctx.fillRect(0,0,c.width,c.height);
  ctx.drawImage(canvas,left,top,right-left,bottom-top,pad,pad,(right-left)*2,(bottom-top)*2);
+ if(contrast){const im=ctx.getImageData(0,0,c.width,c.height),d=im.data;for(let i=0;i<d.length;i+=4){const v=Math.max(d[i],d[i+1],d[i+2]);const q=Math.round(26+229*Math.max(0,Math.min(1,(v-52)/100)));d[i]=d[i+1]=d[i+2]=q;}ctx.putImageData(im,0,0);}
  try{
   await worker.setParameters({tessedit_pageseg_mode:'7'});
   const r=await worker.recognize(c,{}, {text:true});
@@ -421,34 +422,43 @@ async function retryHeaders(worker,canvas,structured,x,u){
  }
  return audit;
 }
-// P2: confirm malformed edited suffix with its own small, muted visual crop.
+// P1: use the muted visual tail even when OCR glued it to the preceding word.
 function editedCandidate(row,canvas,u){
- if(row.kind!=='body'||!row.words?.length)return null;
- const m=row.text.match(/^(.*?)(\s*\([^()]{2,16}\))$/u);
- if(!m||!m[1].trim()||/\(edited\)$/i.test(row.text)||!/[0-9๐-๙]/u.test(m[2]))return null;
- const suffix=m[2].trim().replace(/\s/gu,''),words=row.words;
- let t='',start=words.length;
- while(start>0&&t.length<suffix.length){start--;t=words[start].text.replace(/\s/gu,'')+t;}
- if(t!==suffix||start===0)return null;
- const tail=words.slice(start),head=words.slice(0,start);
- const box={left:Math.max(0,tail[0].x),right:Math.min(canvas.width,tail.at(-1).right),top:Math.max(0,Math.min(...tail.map(w=>w.y))-2),bottom:Math.min(canvas.height,Math.max(...tail.map(w=>w.end))+2)};
- if(box.right<=box.left||box.bottom<=box.top)return null;
- const meanHeight=head.reduce((s,w)=>s+w.end-w.y,0)/head.length;
- if(box.bottom-box.top>meanHeight*.86||box.right-box.left>u*1.8)return null;
- const p=canvas.getContext('2d').getImageData(box.left,box.top,box.right-box.left,box.bottom-box.top).data;
- let bright=0,muted=0;for(let i=0;i<p.length;i+=4){const hi=Math.max(p[i],p[i+1],p[i+2]),lo=Math.min(p[i],p[i+1],p[i+2]);if(hi>85&&hi-lo<35){if(hi>=190)bright++;else muted++;}}
- return muted>=12&&muted>=bright*3?{box,body:m[1].trim()}:null;
+ if(row.kind!=='body'||!u||![row.x,row.right,row.y,row.end].every(Number.isFinite))return null;
+ const m=String(row.text||'').match(/^(.*?)(\s*\([^()]{2,16}\))$/u);
+ if(!m||!m[1].trim()||/\(edited\)$/i.test(row.text))return null;
+ const left=Math.max(0,Math.floor(row.x)),right=Math.min(canvas.width,Math.ceil(row.right+u*.10));
+ const top=Math.max(0,Math.floor(row.y-2)),bottom=Math.min(canvas.height,Math.ceil(row.end+2));
+ if(right<=left||bottom<=top||bottom-top>u*.85)return null;
+ const w=right-left,h=bottom-top,d=canvas.getContext('2d').getImageData(left,top,w,h).data;
+ const bright=new Uint16Array(w),muted=new Uint16Array(w);
+ for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+  const k=(y*w+x)*4,hi=Math.max(d[k],d[k+1],d[k+2]),lo=Math.min(d[k],d[k+1],d[k+2]);
+  if(hi-lo>35)continue;if(hi>=190)bright[x]++;else if(hi>=82)muted[x]++;
+ }
+ let last=-1;for(let x=0;x<w;x++)if(bright[x]>=2)last=x;
+ if(last<0||last>w-8)return null;
+ let a=last+1,b=w-1;while(a<w&&muted[a]<2)a++;while(b>a&&muted[b]<2)b--;
+ if(a>=b||b-a+1<u*.12||b-a+1>u*1.8||a-last>u*.40)return null;
+ let n=0,high=0,ymin=h,ymax=-1;
+ for(let x=a;x<=b;x++){n+=muted[x];high+=bright[x];}
+ for(let y=0;y<h;y++)for(let x=a;x<=b;x++){
+  const k=(y*w+x)*4,hi=Math.max(d[k],d[k+1],d[k+2]),lo=Math.min(d[k],d[k+1],d[k+2]);
+  if(hi>=82&&hi<190&&hi-lo<=35){ymin=Math.min(ymin,y);ymax=Math.max(ymax,y);}
+ }
+ if(n<12||n<high*3||ymax<ymin||ymax-ymin+1>h*.87)return null;
+ return {body:m[1].trim(),box:{left:Math.max(left,left+a-2),right:Math.min(right,left+b+3),top:Math.max(top,top+ymin-2),bottom:Math.min(bottom,top+ymax+3)},evidence:{muted:n,bright:high,height:ymax-ymin+1,rowHeight:h}};
 }
 async function retryEdited(worker,canvas,structured,u){
  const audit=[];
  for(const row of structured.rows){
   if(audit.length>=2)break;
   const candidate=editedCandidate(row,canvas,u);if(!candidate)continue;
-  const v=await retryLine(worker,canvas,candidate.box);
+  const v=await retryLine(worker,canvas,candidate.box,true);
   const accepted=/^\(?edited\)?$/i.test(v.text.trim())&&v.confidence>=65;
   if(accepted)row.resolvedText=candidate.body+' (edited)';
   else row.editedUncertain=true;
-  audit.push({y:row.y,original:row.text,retry:v.text,confidence:v.confidence,accepted});
+  audit.push({y:row.y,original:row.text,retry:v.text,confidence:v.confidence,accepted,evidence:candidate.evidence,box:candidate.box});
  }return audit;
 }
 function suspiciousBody(row,neighbors){
@@ -502,6 +512,14 @@ function markEquivalent(a,b){
  const key=t=>t.normalize('NFC').replace(/[\u0E48-\u0E4C]/gu,'').replace(/\s+/gu,'');
  return a!==b&&key(a)===key(b)&&/[\u0E01-\u0E5B]/u.test(a);
 }
+// P3: retain at most two distinct message crops per identity.
+function releaseNameCrop(c){if(c?.canvas)c.canvas.width=c.canvas.height=1;}
+function keepNameCrops(g,crops){
+ const ranked=crops.sort((a,b)=>b.confidence-a.confidence),best=ranked[0],second=ranked.find(c=>c!==best&&c.name!==best?.name)||ranked[1];
+ const keep=[best,second].filter(Boolean);
+ for(const c of ranked)if(!keep.includes(c))releaseNameCrop(c);
+ g.retryCrops=keep;
+}
 function captureNameCandidates(rows,canvas,u){
  for(const r of rows){
   const c=r.components,b=c?.username;
@@ -509,31 +527,39 @@ function captureNameCandidates(rows,canvas,u){
   const left=Math.max(0,Math.floor(b.left-u*.02)),right=Math.min(canvas.width,Math.ceil(b.right+u*.02));
   const top=Math.max(0,Math.floor(c.top-u*.03)),bottom=Math.min(canvas.height,Math.ceil(c.bottom+u*.03));
   if(right<=left||bottom<=top||bottom-top>u*.65)continue;
-  if(r.group.retryCrop&&r.group.retryCrop.confidence>=r.confidence)continue;
-  if(r.group.retryCrop){r.group.retryCrop.canvas.width=r.group.retryCrop.canvas.height=1;}
+  const existing=r.group.retryCrops||[];
+  if(existing.length>=2&&existing.some(q=>q.name===r.name&&q.confidence>=r.confidence))continue;
   const crop=document.createElement('canvas');crop.width=right-left;crop.height=bottom-top;
   crop.getContext('2d').drawImage(canvas,left,top,crop.width,crop.height,0,0,crop.width,crop.height);
-  r.group.retryCrop={canvas:crop,confidence:r.confidence,name:r.name};
+  keepNameCrops(r.group,[...existing,{canvas:crop,confidence:r.confidence,name:r.name}]);
  }
+}
+function acceptNameEvidence(names,reads,markConflict){
+ if(reads.length<2)return null;
+ const [a,b]=reads;
+ const norm=t=>String(t||'').normalize('NFC').trim().replace(/\s+/gu,' ');
+ const n=norm(a.text);
+ if(!n||n!==norm(b.text)||Math.min(a.confidence,b.confidence)<70||Math.max(a.confidence,b.confidence)<80)return null;
+ const exact=names.some(x=>norm(x)===n);
+ if(markConflict)return exact?n:null;
+ return exact||names.filter(x=>nearName(x,n)).length>=2?n:null;
 }
 async function retryClusters(worker,registry){
  const audit=[];
  try{
   for(const g of registry){
-   const names0=[...g.votes.keys()],markConflict=names0.length>1&&names0.every(n=>n===names0[0]||markEquivalent(n,names0[0]));
-   if(g.merged||g.partial||!g.retryCrop||(!markConflict&&canonicalName({group:g}).stable)||audit.length>=3)continue;
-   const c=g.retryCrop.canvas,v=await retryLine(worker,c,{left:0,right:c.width,top:0,bottom:c.height});
-   const names=[...g.votes.keys()],partial=sharedName([...g.votes]),n=v.text.trim();
-   const agrees=names.filter(a=>nearName(a,n)||a===n).length;
-   const p=partial?.match(/^(\[[^\]]+\]|\(\d+\)) … \| (.+)$/u),matchesFragment=p&&n.startsWith(p[1])&&n.endsWith('| '+p[2]);
-   // A single high-confidence retry may corroborate existing votes; an otherwise
-   // novel spelling is retained only as audit, not promoted to canonical identity.
-   const independentMark=markConflict&&names.includes(n)&&g.retryCrop.name!==n&&v.confidence>=90;
-   const accepted=!!(n&&((!markConflict&&v.confidence>=80&&agrees>=2)||independentMark));
-   if(accepted){g.retryCanonical=n;}
-   audit.push({id:g.id,retry:n,confidence:v.confidence,agrees,fragmentMatch:!!matchesFragment,markConflict,independentMark,accepted});
+   const names=[...g.votes.keys()],markConflict=names.length>1&&names.every(n=>n===names[0]||markEquivalent(n,names[0]));
+   if(g.merged||g.partial||!g.retryCrops?.length||(!markConflict&&canonicalName({group:g}).stable)||audit.length>=3)continue;
+   const reads=[];
+   for(const sample of g.retryCrops.slice(0,2)){
+    const c=sample.canvas,v=await retryLine(worker,c,{left:0,right:c.width,top:0,bottom:c.height},true);
+    reads.push({...v,sourceName:sample.name});
+   }
+   const name=acceptNameEvidence(names,reads,markConflict),accepted=!!name;
+   if(accepted)g.retryCanonical=name;
+   audit.push({id:g.id,retry:name||reads[0]?.text||'',confidence:Math.min(...reads.map(v=>v.confidence)),reads,markConflict,accepted});
   }
- }finally{for(const g of registry)if(g.retryCrop){g.retryCrop.canvas.width=g.retryCrop.canvas.height=1;delete g.retryCrop;}}
+ }finally{for(const g of registry){for(const c of g.retryCrops||[])releaseNameCrop(c);delete g.retryCrops;}}
  return audit;
 }
 function recoverLeadingOrphans(registry,batches){
@@ -608,8 +634,20 @@ function rowOverlap(r,z){
  const h=Math.max(0,Math.min(r.end,z.end)-Math.max(r.y,z.y));
  return w*h/area;
 }
-// Only omit UI residue when its bounding box is inside an existing visual mask.
-// A text-only guess, e.g. a number, is never sufficient evidence for deletion.
+// P2: confirm blank original pixels before deleting suspicious OCR in clean view.
+function noiseCandidate(r,text=String(r.resolvedText??r.text??'').trim()){
+ return (r.kind==='body'||r.kind==='reaction-candidate')&&r.ocrConfidence<70&&/^[\d๐-๙\s=+@.,'"\-]+$/u.test(text)&&/[=+@]/u.test(text);
+}
+function blankNoiseEvidence(r,canvas,textX){
+ if(!noiseCandidate(r)||![r.x,r.right,r.y,r.end].every(Number.isFinite))return null;
+ const x=Math.floor(r.x+textX),y=Math.floor(r.y),right=Math.ceil(r.right+textX),bottom=Math.ceil(r.end);
+ if(x<0||y<0||right>canvas.width||bottom>canvas.height||right<=x||bottom<=y)return null;
+ const w=right-x,h=bottom-y,d=canvas.getContext('2d').getImageData(x,y,w,h).data;
+ let ink=0,peak=0;
+ for(let j=0;j<h;j++){let n=0;for(let i=0;i<w;i++){const k=(j*w+i)*4;if(Math.max(d[k],d[k+1],d[k+2])>=70)n++;}ink+=n;peak=Math.max(peak,n);}
+ return {ink,peak,area:w*h,blank:ink<=Math.max(2,w*h*.001)&&peak<=2};
+}
+// Raw and structured OCR remain intact.
 function cleanLine(r,context,stats){
  const text=String(r.resolvedText??r.text??'').trim();
  if(r.kind==='media'){stats.media++;return {text,row:r,kind:'media'};}
@@ -626,7 +664,8 @@ function cleanLine(r,context,stats){
  if(isBody&&/^#[\p{L}\p{N}_-]+\s*[·•*]\s*(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)(?:\s*[>›])?$/iu.test(text))
   return {text,row:r,kind:'forward-source'};
  // Standalone emoji remains content; an unrecognized glyph or numeric line remains visible.
- const noise=isBody&&r.ocrConfidence<70&&/^[\d๐-๙\s=+@.,'"\-]+$/u.test(text)&&/[=+@]/u.test(text);
+ const noise=noiseCandidate(r,text);
+ if(noise&&r.noiseEvidence?.blank){stats.blankResidue++;return null;}
  if(noise)stats.noiseWarnings++;
  if(r.editedUncertain){stats.editedUncertain++;return {text:text+' [edited ไม่ยืนยัน]',row:r,kind:'uncertain'};}
  const uncertain=isBody&&(r.kind==='reaction-candidate'||noise);
@@ -694,7 +733,7 @@ function boundaryDedup(batches){
  return {batches:view,audit};
 }
 function cleanTranscript(batches,groups=[]){
- const stats={messages:0,unverifiedHeaders:0,continuations:0,unowned:0,replies:0,forwarded:0,edited:0,maskedResidue:0,uncertainResidue:0,wraps:0,unsafeSeams:0,uncertainTimes:0,uncertainDates:0,media:0,occlusionWarnings:0,noiseWarnings:0,editedUncertain:0};
+ const stats={messages:0,unverifiedHeaders:0,continuations:0,unowned:0,replies:0,forwarded:0,edited:0,maskedResidue:0,uncertainResidue:0,wraps:0,unsafeSeams:0,uncertainTimes:0,uncertainDates:0,media:0,occlusionWarnings:0,noiseWarnings:0,blankResidue:0,editedUncertain:0};
  const blocks=[];let current=null,pending=[];
  const flush=()=>{if(current){if(current.occlusionPending){current.body.push({kind:'uncertain',text:'[ข้อความอาจถูก UI บัง — ตรวจภาพต้นฉบับ]',strip:current.warningStrip,row:{},context:current.warningContext});stats.occlusionWarnings++;}blocks.push(current);current=null;}};
  const orphan=(items,reason)=>{if(items.length){blocks.push({header:null,reply:[],body:items,reason});stats.unowned++;}};
@@ -929,6 +968,22 @@ async function readMedia(worker,original,zones){
  return {rows,audit};
 }
 // Down-arrow or other overlay may cover the right edge. Warn, never reconstruct hidden content.
+// P0: use the connected panel core, not outlying matching pixels.
+function panelCore(z,d,ww,u,panel){
+ const h=z.end-z.y,cols=new Uint16Array(ww);
+ for(let y=z.y;y<z.end;y++)for(let x=z.x;x<z.right;x++)if(panel((y*ww+x)*4))cols[x]++;
+ const spans=[];let start=-1;
+ for(let x=z.x;x<=z.right;x++){
+  const on=x<z.right&&cols[x]>=h*.60;
+  if(on&&start<0)start=x;
+  if(!on&&start>=0){spans.push({left:start,right:x});start=-1;}
+ }
+ const joined=[];
+ for(const p of spans){const prev=joined.at(-1);if(prev&&p.left-prev.right<=u*.23)prev.right=p.right;else joined.push({...p});}
+ const core=joined.filter(p=>p.right-p.left>=u*.42&&p.right-p.left<=u*1.35&&p.right>=z.right-u*.15).at(-1);
+ if(!core||core.right-core.left<h*.60||core.right-core.left>h*1.65)return null;
+ return core;
+}
 function edgeOcclusion(ctx,w,h,u){
  if(!u||h<u*2)return null;
  const x0=Math.max(0,Math.floor(w-u*1.55)),y0=Math.max(0,Math.floor(h-u*2.1)),ww=w-x0,hh=h-y0;
@@ -952,8 +1007,8 @@ function edgeOcclusion(ctx,w,h,u){
    if(panel(k))fill++;if(r>=115&&r<=220&&hi-lo<24)arrow++;if(hi>95&&hi-lo>40)color++;
   }
   if(fill/area<.55||arrow/area<.005||color/area>.03)continue;
-  const pad=Math.ceil(u*.055),left=Math.max(0,x0+z.x-pad),top=Math.max(0,y0+z.y-pad),right=Math.min(w,x0+z.right+pad);
-  return {x:left,y:top,end:Math.min(h,y0+z.end+pad),width:right-left};
+  const core=panelCore(z,d,ww,u,panel);if(!core)continue;
+   return {x:x0+core.left,y:y0+z.y,end:y0+z.end,width:core.right-core.left};
  }
  return null;
 }
@@ -992,7 +1047,7 @@ function show(c,start,end,label,incoming=null){
 }
 $('run').onclick=async()=>{
  const files=Array.from($('files').files);if(files.length<1||files.length>20){$('status').textContent='เลือก 1–20 ภาพ';return;}
- $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('structured-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0,incoming=null;const report=['F3.11 independent clock + name evidence + OCR residue + wrap'];
+ $('run').disabled=true;$('ocr').disabled=true;$('output').value='';$('raw-output').value='';$('structured-output').value='';$('files').disabled=true;$('copy').disabled=true;$('preview').replaceChildren();let prev=null,start=0,incoming=null;const report=['F3.11.1 precise panel core + visual edited + blank residue + dual name evidence'];
  try{
   for(let i=0;i<files.length;i++){
    const next=await decode(files[i]);report.push('ภาพ '+(i+1)+': '+next.canvas.width+'×'+next.canvas.height+' crop='+next.cropped);
@@ -1053,7 +1108,7 @@ $('ocr').onclick=async()=>{
    for(const b of [...reactions,...miniAvatars])maskCtx.fillRect(b.x,b.y,b.width,b.end-b.y);
    const preview=document.createElement('details'),label=document.createElement('summary'),masked=document.createElement('img');label.textContent='Mask preview · textX '+x+' · avatar '+geometry.avatarSize+' · '+(reactions.length+miniAvatars.length+(occlusion?1:0))+' ignore zones';masked.style.cssText='display:block;width:100%;height:auto';masked.src=textCanvas.toDataURL('image/png');preview.append(label,masked);strips[i].querySelector('details.mask-preview')?.remove();preview.className='mask-preview';strips[i].append(preview);
    registerVisual(avatars,registry);
-   let result,structured,headerRetries=[],bodyRetries=[],editedRetries=[],mediaAudit=[];
+   let result,structured,headerRetries=[],bodyRetries=[],editedRetries=[],mediaAudit=[],noiseAudit=[];
    try{
     result=await worker.recognize(textCanvas,{}, {blocks:true,text:true});
     structured=structuredLines(result.data,avatars,registry,x,replies,evidence?.visualBlocks||[],u);
@@ -1062,10 +1117,11 @@ $('ocr').onclick=async()=>{
     captureNameCandidates(structured.rows,textCanvas,u);
     try{bodyRetries=await retryBodies(worker,textCanvas,structured,u);}catch(e){bodyRetries.push({error:String(e)});}
     try{editedRetries=await retryEdited(worker,textCanvas,structured,u);}catch(e){editedRetries.push({error:String(e)});}
+    for(const row of structured.rows){const ev=blankNoiseEvidence(row,c,x);if(ev){row.noiseEvidence=ev;noiseAudit.push({y:row.y,text:row.text,...ev});}}
     if(mediaOriginal){const m=await readMedia(worker,mediaOriginal,media);mediaAudit=m.audit;structured.rows.push(...m.rows);structured.rows.sort((a,b)=>(a.y??0)-(b.y??0));}
    }finally{c.width=c.height=textCanvas.width=textCanvas.height=1;if(mediaOriginal)mediaOriginal.width=mediaOriginal.height=1;}
    // Reaction pixels are excluded before OCR; do not discard any recognized text by pattern.
-   audit.push({strip:i+1,textX:x,geometry,height:h,visualBands:bands,replyAnchors:replies,reactionBoxes:reactions,miniAvatarBoxes:miniAvatars,visualSpeakers:avatars.map(a=>({id:a.group.id,y:a.y,end:a.end,distance:a.distance,source:retained.includes(a)?'retained':'local'})),visualBlocks:evidence?.visualBlocks||[],messageBlocks:messageBlocks(structured.rows,avatars),headerRetries,bodyRetries,editedRetries,mediaAudit,edgeOcclusion:occlusion,avatarCandidates:avatars.length,headers:structured.headers,reused:0,registrySize:registry.length,chars:structured.rows.map(r=>r.text).join('\n').length});
+   audit.push({strip:i+1,textX:x,geometry,height:h,visualBands:bands,replyAnchors:replies,reactionBoxes:reactions,miniAvatarBoxes:miniAvatars,visualSpeakers:avatars.map(a=>({id:a.group.id,y:a.y,end:a.end,distance:a.distance,source:retained.includes(a)?'retained':'local'})),visualBlocks:evidence?.visualBlocks||[],messageBlocks:messageBlocks(structured.rows,avatars),headerRetries,bodyRetries,editedRetries,noiseAudit,mediaAudit,edgeOcclusion:occlusion,avatarCandidates:avatars.length,headers:structured.headers,reused:0,registrySize:registry.length,chars:structured.rows.map(r=>r.text).join('\n').length});
    $('status').textContent=$('status').textContent.split('\nOCR audit:')[0]+'\nOCR audit: '+JSON.stringify(audit);
    const raw=String(result?.data?.text||'').trim()||structured.rows.filter(r=>r.kind!=='media').map(r=>r.text).join('\n');
    if(i&&strips[i-1].textContent.includes('รอยต่อไม่ปลอดภัย'))parts.push('[รอยต่อไม่ยืนยัน — อาจมีข้อความซ้ำ]');
