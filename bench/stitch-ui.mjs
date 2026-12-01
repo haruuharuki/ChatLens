@@ -353,8 +353,12 @@ function clockEvidence(s){
  return String(h).padStart(2,'0')+':'+String(n).padStart(2,'0');
 }
 function timestampEvidence(r){
- const raw=r.suffix||'',full=validTimestamp(raw)?normalizeTimestamp(raw):null,rel=relativeTimestamp(raw);
- return {date:full&&!r.dateUncertain?(rel?rel.day:full.slice(0,10)):null,clock:r.clockUncertain?null:clockEvidence(raw),relative:!!rel};
+ const raw=r.suffix||'',rel=relativeTimestamp(raw);
+ // Date-only parsing is independent of the clock, but a dominant-date
+ // disagreement remains uncertain even if the date itself is syntactically valid.
+ const m=String(raw).trim().match(/^(\d{1,2}\/\d{1,2}\/\d{2,4})(\s*BE)?(?=\s|,|$)/i);
+ const probe=m?m[1]+(m[2]||'')+', 12:00 PM':'',date=probe&&validTimestamp(probe)?normalizeTimestamp(probe).slice(0,10):null;
+ return {date:!r.dateUncertain?(rel?rel.day:date):null,clock:r.clockUncertain?null:clockEvidence(raw),relative:!!rel};
 }
 function markClockOutliers(batches){
  const audit=[];
@@ -742,8 +746,8 @@ function cleanTranscript(batches,groups=[]){
     const type=ev.relative?'relative':'absolute';
     if(lastTime&&lastTime.type===type&&comparable<lastTime.value){out.push('[เตือน: เวลาในภาพย้อนกลับ — ตรวจลำดับภาพหรือ OCR]');stats.sequenceWarnings++;}
     lastTime={type,value:comparable};
-    if(date!==day){out.push('['+(ev.relative?date:displayDate(date))+']');day=date;}
    }
+   if(date&&date!==day){out.push('['+(ev.relative?date:displayDate(date))+']');day=date;}
    if(!date)stats.uncertainDates++;
    if(!clock)stats.uncertainTimes++;
    if(r.clockUncertain){stats.sequenceWarnings++;out.push('[เตือน: เวลา OCR ขัดกับข้อความข้างเคียง]');}
@@ -1074,10 +1078,13 @@ $('ocr').onclick=async()=>{
   const clippedRecovery=recoverClipped(registry,batches);
   const leadingRecovery=recoverLeadingOrphans(registry,batches);
   let clusterRetries=[];try{clusterRetries=await retryClusters(worker,registry);}catch(e){clusterRetries.push({error:String(e)});}
-  for(const b of batches)for(const r of b.rows)if(r.group&&!validTimestamp(r.suffix))r.dateUncertain=true;
+  for(const b of batches)for(const r of b.rows)if(r.group){
+   if(!validTimestamp(r.suffix)&&!timestampEvidence({...r,dateUncertain:false}).date)r.dateUncertain=true;
+   else if(!validTimestamp(r.suffix))r.dateUncertain=false;
+  }
   const dates=batches.flatMap(b=>b.rows).filter(r=>r.group).map(r=>normalizeTimestamp(r.suffix)).filter(t=>/^\d{4}-\d{2}-\d{2} /.test(t));
   const counts=new Map();for(const t of dates){const d=t.slice(0,10);counts.set(d,(counts.get(d)||0)+1);}const dominant=[...counts].sort((a,b)=>b[1]-a[1])[0];
-  if(dominant&&dominant[1]>=4&&dominant[1]/dates.length>=.8)for(const b of batches)for(const r of b.rows){if(!r.group)continue;const t=normalizeTimestamp(r.suffix);if(dateOutlier(r.suffix,dominant[0]))r.dateUncertain=true;}
+  if(dominant&&dominant[1]>=4&&dominant[1]/dates.length>=.8)for(const b of batches)for(const r of b.rows){if(!r.group)continue;const d=timestampEvidence({...r,dateUncertain:false}).date;if(d&&/^\d{4}-/.test(d)&&Math.abs(Date.parse(d)-Date.parse(dominant[0]))>86400000)r.dateUncertain=true;}
   const clockOutliers=markClockOutliers(batches);
   for(let i=0;i<batches.length;i++){
    const b=batches[i],resolved=resolveRows(b.rows.map((r,j,arr)=>r.kind==='reply-visual'?{...r,text:(arr[j-1]?.kind==='reply-visual'?'  ':'> Reply: ')+r.text}:r));
